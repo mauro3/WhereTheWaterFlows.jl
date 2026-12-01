@@ -146,6 +146,9 @@ Named tuple with
   (zero-flux cells included).
 - `source_flux`: total source per label.
 - `visited_cells`: number of cells visited.
+
+Note: the upstream walk is recursive, with depth up to the longest flow path. This may
+cause a stack overflow on very big catchments.
 """
 function last_visit_fluxes(dir::AbstractMatrix, terminals,
                            labels::AbstractMatrix{<:Integer}, source::AbstractMatrix;

@@ -80,88 +80,6 @@ Kernel choice:
 - `exponential_kernel`: rougher, shorter-scale structure for same nominal length
 - custom kernel: pass any `kernel_fn(nx, ny, len)` compatible function
 
-## [Seeded sampling and replay](@id SeededSampling)
-
-By default, samples are drawn from Julia's global RNG, so a single draw can only be
-reproduced by replaying the whole sequence. Alternatively, pass a table of per-draw,
-per-field seeds to `map_mc`; any draw can then be regenerated on its own.
-
-```@example seeded_sampling
-using WhereTheWaterFlows, Random
-const WWF = WhereTheWaterFlows
-const WWFR = WWF.Randomly
-
-nx, ny, dx = 24, 22, 100.0
-dem = [1000.0 - 5i - j for i in 1:nx, j in 1:ny]
-source = fill(1e-8, nx, ny)
-dem_uc = WWFR.Uncertainty()
-source_uc = WWFR.Uncertainty(reluc=0.1, correlation_length=2dx)
-ctch_sinks = [WWF.waterflows(dem).sinks]
-
-(; model, sample, initialize, aggregate!, finalize!) = WWFR.make_fns_subaerial(
-    dx, dem, dem_uc, source, source_uc, ctch_sinks)
-seeds = WWFR.make_sample_seeds(8, (:dem, :source); seed=42)
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 8;
-                   seeds, progressmeter=false)
-
-# Replay draw 3 on its own
-draw = sample(; seeds=aggr.sample_seeds[3])
-replayed = model(draw.fields...)
-
-(; ids=aggr.sample_ids, rng_type=aggr.rng_type)
-```
-
-In seeded mode `sample(; seeds)` returns a
-[`WWFR.SeededSample`](@ref WhereTheWaterFlows.Randomly.SeededSample) holding
-`.fields` (the model arguments), `.seeds` and `.rng_type`. Each field gets its own
-`Random.Xoshiro`. The seed-record keys of the built-in wrappers are:
-
-| Wrapper | Seed record keys |
-|---|---|
-| `make_fns_subaerial` | `(:dem, :source)` |
-| `make_fns_subglacial` | `(:surface, :bed, :floatfrac, :source)` |
-
-`initialize()` must then return a named tuple; `map_mc` returns it extended with
-`sample_ids`, `sample_seeds` (both in accumulation order, matching the per-sample flux
-vectors) and `rng_type`. These are not touched by `finalize!`.
-
-To run a subset or a reordered batch, pass the selected seeds and their original IDs:
-
-```@example seeded_sampling
-all_seeds = WWFR.make_sample_seeds(1000, (:dem, :source); seed=42)
-ids = [73, 1000, 12]
-selected = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, length(ids);
-    seeds=all_seeds[ids], sample_ids=ids, progressmeter=false)
-selected.sample_ids
-```
-
-A field's seeds depend only on the master seed and the field name. So changing `n`, or
-adding, removing or reordering other fields, keeps them; this allows paired comparisons
-of runs that differ in one uncertain field. The same seed gives the same field only for
-the same grid, kernel, correlation length, precision and code/package versions, so
-record those along with the seeds. Zero uncertainty consumes no random numbers.
-
-A custom sampler opts in by accepting `sample(; seeds)` and returning a
-`SeededSample`; the model, `aggregate!` and `finalize!` are unchanged:
-
-```@example custom_seeded_sampling
-using WhereTheWaterFlows, Random
-const WWF = WhereTheWaterFlows
-const WWFR = WWF.Randomly
-
-function sample(; seeds)
-    rng = MersenneTwister(seeds.forcing)
-    return WWFR.SeededSample((randn(rng),), seeds; rng_type=MersenneTwister)
-end
-initialize() = (; values=Float64[])
-aggregate!(aggr, value) = push!(aggr.values, value)
-finalize!(aggr) = nothing
-seeds = WWFR.make_sample_seeds(3, (:forcing,); seed=42)
-aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, finalize!, 3;
-                   seeds, progressmeter=false)
-@assert aggr.values[2] == randn(aggr.rng_type(aggr.sample_seeds[2].forcing))
-```
-
 ## What can be configured
 
 High-level Monte Carlo controls:
@@ -380,6 +298,76 @@ mu, sd = mean(aggr.catchment_fluxes[1]), std(aggr.catchment_fluxes[1])
 hist(aggr.catchment_fluxes[1],
      axis=(title  = "mean = $(round(mu, sigdigits=4)), std = $(round(sd, sigdigits=4))",
      xlabel = "flux", ylabel="freq."))
+```
+
+## [Seeded sampling and replay](@id SeededSampling)
+
+The example above draws its samples from Julia's global RNG, so a single draw can only
+be reproduced by replaying the whole sequence. Alternatively, pass a table of per-draw,
+per-field seeds to `map_mc`; any draw can then be regenerated on its own. Continuing
+with the functions from above:
+
+```@example randomly
+seeds = WWFR.make_sample_seeds(20, (:dem, :source); seed=42)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 20;
+                   seeds, progressmeter=false)
+
+# Replay draw 3 on its own
+draw = sample(; seeds=aggr.sample_seeds[3])
+replayed = model(draw.fields...)
+
+(; ids=aggr.sample_ids[1:5], rng_type=aggr.rng_type)
+```
+
+In seeded mode `sample(; seeds)` returns a
+[`WWFR.SeededSample`](@ref WhereTheWaterFlows.Randomly.SeededSample) holding
+`.fields` (the model arguments), `.seeds` and `.rng_type`. Each field gets its own
+`Random.Xoshiro`. The seed-record keys of the built-in wrappers are:
+
+| Wrapper | Seed record keys |
+|---|---|
+| `make_fns_subaerial` | `(:dem, :source)` |
+| `make_fns_subglacial` | `(:surface, :bed, :floatfrac, :source)` |
+
+`initialize()` must then return a named tuple; `map_mc` returns it extended with
+`sample_ids`, `sample_seeds` (both in accumulation order, matching the per-sample flux
+vectors) and `rng_type`. These are not touched by `finalize!`.
+
+To run a subset or a reordered batch, pass the selected seeds and their original IDs.
+The selected draws reproduce those of the full run:
+
+```@example randomly
+ids = [17, 3, 12]
+selected = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, length(ids);
+    seeds=seeds[ids], sample_ids=ids, progressmeter=false)
+@assert selected.catchment_fluxes[1] == aggr.catchment_fluxes[1][ids]
+selected.sample_ids
+```
+
+A field's seeds depend only on the master seed and the field name. So changing `n`, or
+adding, removing or reordering other fields, keeps them; this allows paired comparisons
+of runs that differ in one uncertain field. The same seed gives the same field only for
+the same grid, kernel, correlation length, precision and code/package versions, so
+record those along with the seeds. Zero uncertainty consumes no random numbers.
+
+A custom sampler opts in by accepting `sample(; seeds)` and returning a
+`SeededSample`; the model, `aggregate!` and `finalize!` are unchanged:
+
+```@example custom_seeded_sampling
+using WhereTheWaterFlows, Random
+const WWFR = WhereTheWaterFlows.Randomly
+
+function sample(; seeds)
+    rng = MersenneTwister(seeds.forcing)
+    return WWFR.SeededSample((randn(rng),), seeds; rng_type=MersenneTwister)
+end
+initialize() = (; values=Float64[])
+aggregate!(aggr, value) = push!(aggr.values, value)
+finalize!(aggr) = nothing
+seeds = WWFR.make_sample_seeds(3, (:forcing,); seed=42)
+aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, finalize!, 3;
+                   seeds, progressmeter=false)
+@assert aggr.values[2] == randn(aggr.rng_type(aggr.sample_seeds[2].forcing))
 ```
 
 ## Output interpretation
