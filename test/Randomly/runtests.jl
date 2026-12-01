@@ -12,7 +12,7 @@ const WWF = WhereTheWaterFlows
         events = Symbol[]
         storage = (sum=Ref(0.0), n=Ref(0))
         initialize() = (push!(events, :initialize); storage)
-        sample() = (push!(events, :sample); (2.0, 3.0))
+        sample(seed) = (push!(events, :sample); (2.0, 3.0))
         model(a, b) = (push!(events, :model); a + b)
         function aggregate!(aggr, out)
             push!(events, :aggregate)
@@ -27,7 +27,8 @@ const WWF = WhereTheWaterFlows
         end
         aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, n;
                           progressmeter=false)
-        @test aggr === storage
+        @test aggr.sum === storage.sum && aggr.n === storage.n
+        @test length(aggr.sample_seeds) == n
         @test aggr.sum[] == 5.0
         @test aggr.n[] == n
         @test events == [:initialize; repeat([:sample, :model, :aggregate], n); :finalize]
@@ -86,9 +87,9 @@ end
         sa_exponential = WWFR.make_grf_sampler(128, 128, WWFR.exponential_kernel, 10.0)
         sa_planned = WWFR.make_grf_sampler(128, 128, WWFR.gaussian_kernel, 10.0;
                                            fftw_plan=:estimate)
-        @test size(sa_gaussian()) == (128, 128)
-        @test size(sa_exponential()) == (128, 128)
-        @test size(sa_planned()) == (128, 128)
+        @test size(sa_gaussian(Xoshiro(1))) == (128, 128)
+        @test size(sa_exponential(Xoshiro(1))) == (128, 128)
+        @test size(sa_planned(Xoshiro(1))) == (128, 128)
     end
 end
 
@@ -103,14 +104,14 @@ end
             uc = WWFR.Uncertainty(; absuc, reluc, abs_bounds=bounds,
                                    covariance_fn=unused_kernel)
             sampler = WWFR.make_sampler(1.0, field, uc)
-            @test iszero(sampler())
-            result = WWFR.make_field_realization(field, sampler, uc)
+            @test iszero(sampler(Random.default_rng()))
+            result = WWFR.make_field_realization(Random.default_rng(), field, sampler, uc)
             @test isequal(result, field .+ Float32(clamp(0.0, bounds...)))
             @test eltype(result) == Float32
             @test result !== field
             result[1, 1] = 100
             @test isequal(field, original)
-            @test isequal(WWFR.make_field_realization(field, sampler, uc),
+            @test isequal(WWFR.make_field_realization(Random.default_rng(), field, sampler, uc),
                           field .+ Float32(clamp(0.0, bounds...)))
         end
     end
@@ -121,7 +122,7 @@ end
     Random.seed!(42)
     uc = WWFR.Uncertainty()
     sampler = WWFR.make_sampler(1.0, field, uc)
-    WWFR.make_field_realization(field, sampler, uc)
+    WWFR.make_field_realization(Random.default_rng(), field, sampler, uc)
     @test rand() == expected_draw
 
     # A nonzero entry in either uncertainty field still takes the GRF path.

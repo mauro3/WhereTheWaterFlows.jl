@@ -133,7 +133,7 @@ end
     fields,noice = model(bed,bed,ones(7,9),source)
     @test fields.source === source
     @test all(iszero,noice.routing.area.dissipation_melt_rate)
-    current_sample() = (bed,bed,ones(7,9),source)
+    current_sample(_) = (bed,bed,ones(7,9),source)
     aggr = WWFR.map_mc(model,current_sample,initialize,aggregate!,finalize!,2;progressmeter=false)
     @test all(iszero,aggr.melt_rate)
     @test aggr.areas_total ≈ plain.area rtol=1e-6

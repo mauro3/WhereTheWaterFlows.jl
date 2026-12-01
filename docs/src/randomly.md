@@ -19,7 +19,7 @@ Typical usage is:
 The key design idea is that `map_mc` is generic: it does not know anything
 about routing fields. It calls five functions you provide:
 
-- `sample()`: generate one stochastic input realization,
+- `sample(seed)`: generate the stochastic input realization for `seed`,
 - `model(args...)`: run one deterministic forward model,
 - `initialize()`: create fresh aggregate storage,
 - `aggregate!(aggr, output)`: accumulate one realization in place,
@@ -84,11 +84,11 @@ Kernel choice:
 
 High-level Monte Carlo controls:
 - `map_mc(model, sample, initialize, aggregate!, finalize!, n;
-  progressmeter=true, seeds=nothing, sample_ids=1:n)`
-- `n`: number of realizations (`1 <= n <= 2048` enforced)
+  progressmeter=true, seed=nothing, seeds=nothing)`
+- `n`: number of realizations (`n <= 2048` enforced)
 - `progressmeter`: set `false` for quiet batch/CI runs
-- `seeds`: one per-field seed record per draw, enabling seeded mode
-- `sample_ids`: one integer ID per draw, used for seeded metadata (not RNG derivation)
+- `seed`: seeds the stream of per-draw seeds (default: Julia's global RNG)
+- `seeds`: alternatively, the per-draw seeds themselves, e.g. to rerun selected draws
 
 Subaerial wrapper (`make_fns_subaerial`):
 - uncertain fields: `dem`, `source`
@@ -120,7 +120,7 @@ In WWFR wrappers, reduction happens in three stages:
 3. `finalize!(aggr)` finalizes (typically divides accumulated maps by `n`).
 
 `map_mc` calls initialization and finalization once each and returns the aggregate
-storage (in seeded mode extended by the seed metadata). Return values from the two
+storage extended by the per-draw seeds `sample_seeds`. Return values from the two
 mutating callbacks are ignored.
 
 ## How outputs are reduced
@@ -231,7 +231,7 @@ The built-in `make_fns_subaerial`/`make_fns_subglacial` are templates. If your
 model has different outputs, constraints, or diagnostics, define your own callbacks:
 
 - `model(args...)`
-- `sample()`
+- `sample(seed)`
 - `initialize()`
 - `aggregate!(aggr, out)`
 - `finalize!(aggr)`
@@ -242,7 +242,7 @@ Minimal skeleton:
 
 ```julia
 model(a, b) = my_forward_model(a, b)
-sample() = (draw_a(), draw_b())
+sample(seed) = (draw_a(WWFR.field_rng(seed, :a)), draw_b(WWFR.field_rng(seed, :b)))
 
 function initialize()
     return (sumfield = Ref(0.0), n = Ref(0))
@@ -262,8 +262,10 @@ end
 
 `initialize` creates storage once at the beginning of the Monte Carlo run.
 `aggregate!` updates it after each forward model evaluation, and `finalize!`
-normalizes the result at the end. Use mutable storage (arrays, `Ref`s, or a mutable
-struct) for values updated in place.
+normalizes the result at the end. `initialize` must return a named tuple; use mutable
+storage (arrays, `Ref`s, or a mutable struct) for values updated in place. `sample` must
+draw all its random numbers from RNGs made from `seed`, see
+[Seeded sampling and replay](@ref SeededSampling).
 
 `map_mc` currently runs samples sequentially.
 
@@ -302,72 +304,55 @@ hist(aggr.catchment_fluxes[1],
 
 ## [Seeded sampling and replay](@id SeededSampling)
 
-The example above draws its samples from Julia's global RNG, so a single draw can only
-be reproduced by replaying the whole sequence. Alternatively, pass a table of per-draw,
-per-field seeds to `map_mc`; any draw can then be regenerated on its own. Continuing
-with the functions from above:
+`map_mc` gives each draw its own `UInt64` seed and calls `sample(seed)`. The seeds are
+stored in `aggr.sample_seeds` (in accumulation order, matching the per-sample flux
+vectors), so any draw can be replayed on its own. Continuing with the functions from
+above:
 
 ```@example randomly
-seeds = WWFR.make_sample_seeds(20, (:dem, :source); seed=42)
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 20;
-                   seeds, progressmeter=false)
-
 # Replay draw 3 on its own
-draw = sample(; seeds=aggr.sample_seeds[3])
-replayed = model(draw.fields...)
+replayed = model(sample(aggr.sample_seeds[3])...)
 
-(; ids=aggr.sample_ids[1:5], rng_type=aggr.rng_type)
-```
-
-In seeded mode `sample(; seeds)` returns a
-[`WWFR.SeededSample`](@ref WhereTheWaterFlows.Randomly.SeededSample) holding
-`.fields` (the model arguments), `.seeds` and `.rng_type`. Each field gets its own
-`Random.Xoshiro`. The seed-record keys of the built-in wrappers are:
-
-| Wrapper | Seed record keys |
-|---|---|
-| `make_fns_subaerial` | `(:dem, :source)` |
-| `make_fns_subglacial` | `(:surface, :bed, :floatfrac, :source)` |
-
-`initialize()` must then return a named tuple; `map_mc` returns it extended with
-`sample_ids`, `sample_seeds` (both in accumulation order, matching the per-sample flux
-vectors) and `rng_type`. These are not touched by `finalize!`.
-
-To run a subset or a reordered batch, pass the selected seeds and their original IDs.
-The selected draws reproduce those of the full run:
-
-```@example randomly
+# Rerun a selection of draws; they reproduce those of the full run
 ids = [17, 3, 12]
 selected = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, length(ids);
-    seeds=seeds[ids], sample_ids=ids, progressmeter=false)
+    seeds=aggr.sample_seeds[ids], progressmeter=false)
 @assert selected.catchment_fluxes[1] == aggr.catchment_fluxes[1][ids]
-selected.sample_ids
 ```
 
-A field's seeds depend only on the master seed and the field name. So changing `n`, or
-adding, removing or reordering other fields, keeps them; this allows paired comparisons
-of runs that differ in one uncertain field. The same seed gives the same field only for
-the same grid, kernel, correlation length, precision and code/package versions, so
-record those along with the seeds. Zero uncertainty consumes no random numbers.
+The seeds are nested in two levels:
 
-A custom sampler opts in by accepting `sample(; seeds)` and returning a
-`SeededSample`; the model, `aggregate!` and `finalize!` are unchanged:
+1. The per-draw seeds are taken, before any sampling, from one stream: by default Julia's
+   global RNG (as seeded by `Random.seed!` above), or `Xoshiro(seed)` with
+   `map_mc(...; seed)`. So draw `k` gets the same seed whatever `n` is.
+2. Within a draw, each field gets its own RNG
+   [`WWFR.field_rng`](@ref WhereTheWaterFlows.Randomly.field_rng)`(seed, name)`, made
+   from the draw seed and the field name only. The names of the built-in wrappers are:
+
+| Wrapper | Field names |
+|---|---|
+| `make_fns_subaerial` | `:dem, :source` |
+| `make_fns_subglacial` | `:surface, :bed, :floatfrac, :source` |
+
+Thus a field's noise in draw `k` does not change when other uncertain fields are added or
+removed; this allows paired comparisons of runs that differ in one uncertain field.
+Changing `absuc` or `reluc` rescales the same noise. The same seed gives the same field
+only for the same grid, kernel, correlation length, precision and code/package versions,
+so record those along with the seeds. Zero uncertainty consumes no random numbers.
+
+A custom sampler takes the seed and makes its RNGs from it, for instance with `field_rng`:
 
 ```@example custom_seeded_sampling
-using WhereTheWaterFlows, Random
+using WhereTheWaterFlows
 const WWFR = WhereTheWaterFlows.Randomly
 
-function sample(; seeds)
-    rng = MersenneTwister(seeds.forcing)
-    return WWFR.SeededSample((randn(rng),), seeds; rng_type=MersenneTwister)
-end
+sample(seed) = (randn(WWFR.field_rng(seed, :forcing)),)
 initialize() = (; values=Float64[])
 aggregate!(aggr, value) = push!(aggr.values, value)
 finalize!(aggr) = nothing
-seeds = WWFR.make_sample_seeds(3, (:forcing,); seed=42)
 aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, finalize!, 3;
-                   seeds, progressmeter=false)
-@assert aggr.values[2] == randn(aggr.rng_type(aggr.sample_seeds[2].forcing))
+                   seed=42, progressmeter=false)
+@assert aggr.values[2] == only(sample(aggr.sample_seeds[2]))
 ```
 
 ## Output interpretation
@@ -379,6 +364,7 @@ For subaerial runs, aggregated outputs:
 - `stream_length`: Monte Carlo mean stream-length field
 - `catchments`: per-sink occurrence frequency map (0-1)
 - `catchment_fluxes`: per-sink vectors of sample fluxes
+- `sample_seeds`: seed of each draw, see [Seeded sampling and replay](@ref SeededSampling)
 
 ### [Subglacial aggregate outputs (`make_fns_subglacial`)](@id SubglAggr)
 
@@ -403,11 +389,10 @@ using `make_fns_subglacial`.
 | `aggr.lake_vol_fixed_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (fixed-surface case) | Per-sample vector (not averaged) |
 | `aggr.lake_vol_free_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (free-surface case) | Per-sample vector (not averaged) |
 | `aggr.n_samples[]` | `Int` (`Ref`) | Number of Monte Carlo realizations accumulated | Final count |
+| `aggr.sample_seeds` | `Vector{UInt64}` (length `n_samples`) | Seed of each draw, see [Seeded sampling and replay](@ref SeededSampling) | Per-sample vector (added by `map_mc`) |
 
 Notes:
 
-- Seeded runs also contain `sample_ids`, `sample_seeds` and `rng_type`, see
-  [Seeded sampling and replay](@ref SeededSampling).
 - For `aggr.catchment_fluxes.*`, element `i` is the flux distribution for outlet
   group `i`; each inner vector has length `aggr.n_samples`.
 - If `ctch_sinks` is empty, `aggr.catchments` has zero groups and
@@ -418,8 +403,8 @@ Notes:
 - Use `absuc` for additive error floors; `reluc` for proportional uncertainty.
 - Keep `correlation_length` meaningfully smaller than domain size (as a rule of
   thumb, at least around 3x smaller than domain extent).
-- Use [seed records](@ref SeededSampling) for reproducible runs and replay of single
-  draws.
+- Use `map_mc(...; seed)` or `Random.seed!` for reproducible runs, and
+  [`aggr.sample_seeds`](@ref SeededSampling) to replay single draws.
 - Start with small `n` while validating model setup; scale up after checks.
 
 ## Examples

@@ -120,7 +120,7 @@ end
 Build a Gaussian random field sampler with cached covariance setup.
 
 `nx`, `ny` are grid dimensions and `len` is the correlation length in cells.
-Call as `sampler([rng])`; `rng` defaults to `Random.default_rng()`.
+Call as `sampler(rng)`.
 
 `T` sets the precision. `fftw_plan` is `nothing` (unplanned), `:estimate` or
 `:measure`; planning consumes no random numbers. Internal helper.
@@ -133,7 +133,7 @@ function make_grf_sampler(nx, ny, kernel_fn, len; T=Float64, fftw_plan=nothing)
         let
             l = max(T(len), eps(T)) # l==0 leads to NaNs
             ker = make_kernel(kernel_fn, nx, ny, l) # pre-compute kernel
-            return (rng=Random.default_rng()) -> eq18(rng, nx, ny, l, ker)
+            return rng -> eq18(rng, nx, ny, l, ker)
         end
     elseif fftw_plan in [:estimate, :measure]
         let
@@ -145,8 +145,7 @@ function make_grf_sampler(nx, ny, kernel_fn, len; T=Float64, fftw_plan=nothing)
             tmp = zeros(T, nnx, nny)
             p_rfft = plan_rfft(tmp; flags)
             p_irfft = plan_irfft(p_rfft*tmp, nnx; flags)
-            return (rng=Random.default_rng()) ->
-                eq18_plannedfftw(rng, nx, ny, l, ker, p_rfft, p_irfft)
+            return rng -> eq18_plannedfftw(rng, nx, ny, l, ker, p_rfft, p_irfft)
         end
     else
         error("Unrecognized fftw_plan value: $fftw_plan")

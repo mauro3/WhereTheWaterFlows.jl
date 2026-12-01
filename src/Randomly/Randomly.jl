@@ -8,10 +8,10 @@ using Random
 
 include("grf.jl")
 include("blocksparse.jl")
-include("seeding.jl")
 
 export Uncertainty, map_mc, make_fns_subaerial, make_fns_subglacial,
-       gaussian_kernel, exponential_kernel, SeededSample, make_sample_seeds
+       gaussian_kernel, exponential_kernel
+public field_rng
 
 """
 Type to hold the uncertainty information for a field.
@@ -43,17 +43,21 @@ function Uncertainty(; absuc=0,
 end
 
 """
-    make_sampler(dx, field, uncert) -> sampler
+    field_rng(seed, name) -> Xoshiro
 
-Build a GRF sampler for a field's uncertainty on a grid with spacing `dx`.
+Make the RNG for field `name` of the draw with `seed`.
 
-Call as `sampler([rng])`; `rng` defaults to `Random.default_rng()`. Zero uncertainty
-returns zeros without consuming random numbers. Internal helper.
+It depends only on `seed` and `name`, not on which other fields are sampled or in
+which order. Thus the field `name` of a draw stays the same when other uncertain
+fields are added or removed. Use it in custom samplers to get the same property.
 """
+field_rng(seed::Integer, name::Symbol) = Xoshiro([UInt64(seed); codeunits(String(name))])
+
 function make_sampler(dx, field, uncert)
     if iszero(uncert.absuc) && iszero(uncert.reluc)
         # Keep the usual scaling/bounds path, but avoid kernel setup and FFTs.
-        return (rng=Random.default_rng()) -> fill!(similar(field), zero(eltype(field)))
+        # The unused argument would be the random RNG argument.
+        return _ -> fill!(similar(field), zero(eltype(field)))
     end
     (;correlation_length, covariance_fn) = uncert
     len = correlation_length/dx
@@ -64,15 +68,10 @@ function make_sampler(dx, field, uncert)
 end
 
 """
-    make_field_realization([rng::AbstractRNG], field, sampler, uncert::Uncertainty)
+    make_field_realization(rng, field, sampler, uncert::Uncertainty)
 
-Draw a perturbation with `sampler(rng)`, scale and bound it, and add it to `field`.
-
-Bounds constrain the perturbation, not the final field value. Internal helper.
+Make a realization of a field, drawing the random numbers from `rng`.
 """
-make_field_realization(field, sampler, uncert::Uncertainty) =
-    make_field_realization(Random.default_rng(), field, sampler, uncert)
-
 function make_field_realization(rng::AbstractRNG, field, sampler, uncert::Uncertainty)
     (;absuc, reluc, abs_bounds) = uncert
     s = sampler(rng)
@@ -90,72 +89,66 @@ end
 
 """
     map_mc(model, sample, initialize, aggregate!, finalize!, n;
-           progressmeter=true, seeds=nothing, sample_ids=1:n)
+           progressmeter=true, seed=nothing, seeds=nothing)
 
 Run Monte Carlo sampling and aggregate model outputs in place.
 
-# Arguments
-- `model`: called as `model(input...)` for each sampled `input`.
-- `sample`: `sample()` returns the model input; in seeded mode `sample(; seeds)`
-  returns a [`SeededSample`](@ref).
-- `initialize`: `initialize()` creates the aggregate storage.
-- `aggregate!`: `aggregate!(aggr, model_output)` accumulates one draw in place.
-- `finalize!`: `finalize!(aggr)` normalizes in place once at the end.
-- `n`: number of draws, `1 <= n <= 2048` (catchment counts use Float16).
+Args
+- model   -- the model function, runs with `output = model(sample(seed)...)`
+- sample  -- `input = sample(seed)` returns the sample for the `UInt64` `seed`, to use
+             as input to model. The same seed must give the same sample.
+- initialize -- called once to create aggregation storage (no arguments); must return
+                a named tuple
+- aggregate! -- called as `aggregate!(aggr, model(sample(seed)...))` for each of the `n` realizations
+- finalize! -- called as `finalize!(aggr)` once at the end and updates `aggr` in-place.
 
-# Keyword arguments
-- `progressmeter=true`: show a progress bar.
-- `seeds=nothing`: optional vector of `n` per-draw seed records, e.g. from
-  [`make_sample_seeds`](@ref).
-- `sample_ids=1:n`: draw IDs recorded in seeded mode (labels only, not used for seeding).
+Kwargs
+- `progressmeter=true` -- set `false` to suppress progress updates
+- `seed=nothing` -- seeds the stream from which the per-draw seeds are taken;
+  `nothing` uses `Random.default_rng()`. Draw `k` gets the same seed whatever `n` is.
+- `seeds=nothing` -- alternatively, the `n` per-draw seeds, e.g. to rerun a selection
+  of draws from `aggr.sample_seeds`
 
-# Returns
-- The aggregate. In seeded mode, `initialize()` must return a named tuple, which is
-  extended with `sample_ids`, `sample_seeds` and `rng_type` (in accumulation order).
+Return the aggregate extended with `sample_seeds`, the seed of each draw in
+accumulation order. Draw `k` can be replayed with `model(sample(aggr.sample_seeds[k])...)`.
+
+The sample count must be at most 2048 because catchment frequencies use Float16
+counts.
 """
 function map_mc(model, sample, initialize, aggregate!, finalize!, n;
-                progressmeter=true, seeds=nothing, sample_ids=1:n)
-    n > 0 || throw(ArgumentError("Sample count must be positive"))
+                progressmeter=true, seed=nothing, seeds=nothing)
     n>2048 && error("""Cannot take more than 2048 samples as otherwise
                        the aggregation for the catchment probabilities does not work anymore
                        as Float16 are used.""")
-    seeded = !isnothing(seeds)
-    seeded && length(seeds) != n && throw(DimensionMismatch("Expected $n seed records"))
-    length(sample_ids) == n || throw(DimensionMismatch("Expected $n sample IDs"))
+    seeds = if isnothing(seeds)
+        # draw all seeds up front, such that sampling cannot shift the seed stream
+        rng = isnothing(seed) ? Random.default_rng() : Xoshiro(seed)
+        rand(rng, UInt64, n)
+    else
+        isnothing(seed) || throw(ArgumentError("Pass either `seed` or `seeds`, not both"))
+        length(seeds) == n || throw(DimensionMismatch("Expected $n seeds, got $(length(seeds))"))
+        collect(UInt64, seeds)
+    end
 
     lockobj = Threads.ReentrantLock()
     # initialize aggregate storage
     aggr = initialize()
+    aggr isa NamedTuple && !haskey(aggr, :sample_seeds) || throw(ArgumentError(
+        "`initialize()` must return a named tuple without a `sample_seeds` field"))
     p = Progress(n)
     # Threading issues:
     # - excessive memory usage (mem-leak? Maybe fixed now with hand-rolled GRF)
     for i=1:n
-        if seeded
-            draw = sample(; seeds=seeds[i])::SeededSample
-            if i == 1 # add provenance fields to the aggregate
-                aggr = merge(aggr::NamedTuple, (;sample_ids=Int[],
-                    sample_seeds=typeof(draw.seeds)[], rng_type=draw.rng_type))
-            end
-            # check before running the model so that aggr and metadata stay in step
-            draw.rng_type === aggr.rng_type && draw.seeds isa eltype(aggr.sample_seeds) ||
-                throw(ArgumentError("All samples must use the same RNG type and seed fields"))
-            input = draw.fields
-        else
-            input = sample()
-        end
+        input = sample(seeds[i])
         res = model(input...)
         lock(lockobj) do
             aggregate!(aggr, res)
-            if seeded
-                push!(aggr.sample_ids, sample_ids[i])
-                push!(aggr.sample_seeds, draw.seeds)
-            end
         end
         progressmeter && next!(p)
     end
     # finalize aggregate
     finalize!(aggr)
-    return aggr
+    return merge(aggr, (;sample_seeds=seeds))
 end
 
 """
@@ -200,8 +193,9 @@ Kwargs
 Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `model(surf, bed, floatfrac, source)` returns
   `(;surf, bed, dx, floatfrac, source), waterflows_subglacial(...)`.
-- `sample()` returns `surf, bed, float, source`. `sample(; seeds)` takes a seed record
-  `(;surface, bed, floatfrac, source)` and returns a [`SeededSample`](@ref).
+- `sample([seed])` returns `surf, bed, float, source`; each field's noise comes from
+  [`field_rng`](@ref)`(seed, name)` with `name` one of `:surface, :bed, :floatfrac, :source`.
+  `seed` defaults to `rand(UInt64)`.
 - `initialize()` creates fresh aggregate storage.
 - `aggregate!(aggr, out)` accumulates one model output in place.
 - `finalize!(aggr)` normalizes accumulated maps, leaving per-sample vectors unchanged.
@@ -235,14 +229,12 @@ function make_fns_subglacial(dx,
         beddem_grf_sampler = make_sampler(dx, beddem, beddem_uc)
         floatfrac_grf_sampler = make_sampler(dx, floatfrac, floatfrac_uc)
         source_grf_sampler = make_sampler(dx, source, source_uc)
-        function (;seeds=nothing)
-            rng(field) = isnothing(seeds) ? Random.default_rng() : Xoshiro(seeds[field])
-            surf = make_field_realization(rng(:surface), surfdem, surfdem_grf_sampler, surfdem_uc)
-            bed = make_field_realization(rng(:bed), beddem, beddem_grf_sampler, beddem_uc)
-            float = make_field_realization(rng(:floatfrac), floatfrac, floatfrac_grf_sampler, floatfrac_uc)
-            src = make_field_realization(rng(:source), source, source_grf_sampler, source_uc)
-            fields = (surf, bed, float, src)
-            return isnothing(seeds) ? fields : SeededSample(fields, seeds)
+        function (seed=rand(UInt64))
+            surf = make_field_realization(field_rng(seed, :surface), surfdem, surfdem_grf_sampler, surfdem_uc)
+            bed = make_field_realization(field_rng(seed, :bed), beddem, beddem_grf_sampler, beddem_uc)
+            float = make_field_realization(field_rng(seed, :floatfrac), floatfrac, floatfrac_grf_sampler, floatfrac_uc)
+            src = make_field_realization(field_rng(seed, :source), source, source_grf_sampler, source_uc)
+            return surf, bed, float, src
         end
     end
 
@@ -361,8 +353,9 @@ Kwargs
 
 Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `model(dem_, source_)` returns `(; dem, dx, source), waterflows(...)`.
-- `sample()` returns one sampled `(dem_, source_)`. `sample(; seeds)` takes a seed
-  record `(;dem, source)` and returns a [`SeededSample`](@ref).
+- `sample([seed])` returns one sampled `(dem_, source_)`; each field's noise comes from
+  [`field_rng`](@ref)`(seed, name)` with `name` one of `:dem, :source`.
+  `seed` defaults to `rand(UInt64)`.
 - `initialize()` creates fresh aggregate storage.
 - `aggregate!(aggr, out)` accumulates one model output in place.
 - `finalize!(aggr)` normalizes accumulated maps, leaving per-sample vectors unchanged.
@@ -384,12 +377,10 @@ function make_fns_subaerial(dx,
     sample = let
         dem_sampler = make_sampler(dx, dem, dem_uc)
         source_sampler = make_sampler(dx, source, source_uc)
-        function (;seeds=nothing)
-            rng(field) = isnothing(seeds) ? Random.default_rng() : Xoshiro(seeds[field])
-            dem_ = make_field_realization(rng(:dem), dem, dem_sampler, dem_uc)
-            src_ = make_field_realization(rng(:source), source, source_sampler, source_uc)
-            fields = (dem_, src_)
-            return isnothing(seeds) ? fields : SeededSample(fields, seeds)
+        function (seed=rand(UInt64))
+            dem_ = make_field_realization(field_rng(seed, :dem), dem, dem_sampler, dem_uc)
+            src_ = make_field_realization(field_rng(seed, :source), source, source_sampler, source_uc)
+            return dem_, src_
         end
     end
 
