@@ -1,7 +1,7 @@
 # Misc post-processing functions
 
 export catchment, catchment!, catchments, catchment_flux, prune_catchments, fill_dem
-public last_visit_fluxes
+public find_source_area_exits
 
 """
     prune_catchments(catchments, minsize)
@@ -126,70 +126,84 @@ function catchment_flux(cellarea, c::Union{BitArray, AbstractMatrix{<:Bool}})
 end
 
 """
-    last_visit_fluxes(dir, terminals, labels, source; nlabels=maximum(labels))
+    find_source_area_exits(dir, sinks, labels, source; nlabels=maximum(labels))
 
-Allocate each labelled source to the last cell with the same label on its flow path.
+Find where the flow paths exit the given source areas.
 
-Paths may leave and re-enter a region; label `0` means no region. Only cells draining
-to one of the `terminals` (e.g. the sinks) are visited. Routing is not changed.
+The source areas are given by `labels` (`1..nlabels`; `0` is no area). The source of each
+labelled cell is routed downstream to the last cell of its area on its flow path, i.e. to
+where the flow finally leaves that area. A path may leave an area and re-enter it; only
+the final exit counts. The routing itself is not changed, and only cells draining to one
+of the `sinks` are visited.
+
+A flow path ends at the first of the `sinks` it reaches. Thus, as for [`catchment`](@ref),
+`sinks` can also be any set of cells, e.g. those of a lake, and the result does not
+depend on their order.
 
 # Arguments
 - `dir`: D8 flow directions.
-- `terminals`: cells where the flow trees end, each given once.
-- `labels`: integer region labels (`0..nlabels`), same size as `dir`.
+- `sinks`: cells where the flow paths end (e.g. the `sinks` returned by
+  [`waterflows`](@ref), plus any remaining pits, or lake cells); duplicates are ignored.
+- `labels`: integer source-area labels, same size as `dir`.
 - `source`: source per cell, same size as `dir`.
-- `nlabels`: number of regions; set it to keep absent regions in `source_flux`.
+- `nlabels`: number of source areas; set it to keep areas absent from `labels` in
+  `source_flux`.
 
 # Returns
 Named tuple with
-- `cells`, `labels`, `flux`: the last-visit cells, their label and allocated flux
-  (zero-flux cells included).
-- `source_flux`: total source per label.
-- `visited_cells`: number of cells visited.
+- `cells`, `labels`, `flux`: the exit cells, their source area and the flux leaving there.
+  An area can have several exits; exits with zero flux are included.
+- `source_flux`: total source per area, equal to the sum of its exit fluxes.
+- `visited_cells`: number of cells visited, e.g. to check that `sinks` cover the grid.
 
 Note: the upstream walk is recursive, with depth up to the longest flow path. This may
 cause a stack overflow on very big catchments.
 """
-function last_visit_fluxes(dir::AbstractMatrix, terminals,
-                           labels::AbstractMatrix{<:Integer}, source::AbstractMatrix;
-                           nlabels=maximum(labels))
+function find_source_area_exits(dir::AbstractMatrix, sinks,
+                                labels::AbstractMatrix{<:Integer}, source::AbstractMatrix;
+                                nlabels=maximum(labels))
     Base.require_one_based_indexing(dir, labels, source)
     axes(dir) == axes(labels) == axes(source) ||
         throw(DimensionMismatch("Directions, labels and source grids differ"))
     0 <= minimum(labels) && maximum(labels) <= nlabels ||
         throw(ArgumentError("Labels must lie between zero and nlabels"))
     T = float(eltype(source))
-    s = (;dir, labels, source,
-         anchors=zeros(Int, nlabels), # per label: index into `cells` of the current anchor
+    is_sink = falses(size(dir))
+    for I in sinks
+        is_sink[I] = true
+    end
+    s = (;dir, labels, source, is_sink,
+         exits=zeros(Int, nlabels), # per label: index into `cells` of the current exit
          cells=CartesianIndex{2}[], regions=Int[], flux=T[], source_flux=zeros(T, nlabels))
-    visited = sum(I -> _last_visit_fluxes!(s, I), terminals; init=0)
+    visited = sum(I -> _find_source_area_exits!(s, I), unique(sinks); init=0)
     return (;cells=s.cells, labels=s.regions, flux=s.flux,
             source_flux=s.source_flux, visited_cells=visited)
 end
 
-function _last_visit_fluxes!(s, I)
-    # Walk upstream (depth first) from the terminal. The first cell of a label met on
-    # the way up is the last one on the way down: it becomes that label's anchor for
-    # all upstream cells, until the walk returns past it.
+function _find_source_area_exits!(s, I)
+    # Walk upstream (depth first) from the sink. The first cell of a label met on the
+    # way up is the last one on the way down: it becomes that label's exit for all
+    # upstream cells, until the walk returns past it.
     label = s.labels[I]
-    is_anchor = label > 0 && s.anchors[label] == 0
-    if is_anchor
+    is_exit = label > 0 && s.exits[label] == 0
+    if is_exit
         push!(s.cells, I)
         push!(s.regions, label)
         push!(s.flux, 0)
-        s.anchors[label] = length(s.cells)
+        s.exits[label] = length(s.cells)
     end
     if label > 0
-        s.flux[s.anchors[label]] += s.source[I]
+        s.flux[s.exits[label]] += s.source[I]
         s.source_flux[label] += s.source[I]
     end
     visited = 1
     for J in iterate_D9(I, s.dir)
-        if J != I && flowsinto(J, s.dir[J], I)
-            visited += _last_visit_fluxes!(s, J)
+        # another sink ends the paths through it: it is walked from itself
+        if J != I && !s.is_sink[J] && flowsinto(J, s.dir[J], I)
+            visited += _find_source_area_exits!(s, J)
         end
     end
-    is_anchor && (s.anchors[label] = 0) # sibling branches need their own anchor
+    is_exit && (s.exits[label] = 0) # sibling branches need their own exit
     return visited
 end
 
