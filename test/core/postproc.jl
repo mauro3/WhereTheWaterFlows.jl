@@ -96,3 +96,32 @@ end
     @test prune_catchments(fill(-1, 2, 3), 2) == fill(-1, 2, 3)
     @test size(prune_catchments(zeros(Int, 0, 0), 2)) == (0, 0)
 end
+
+@testset "find_source_area_exits" begin
+    # Column 1 flows to the sink (1,1); column 2 flows left into column 1.
+    dir = fill(WWF.ind2dir(CartesianIndex(-1, 0)), 6, 2)
+    dir[:, 2] .= WWF.ind2dir(CartesianIndex(0, -1))
+    dir[1, 1] = WWF.SINK
+    # Label 1 is left and re-entered along column 1; (1,2) is a sibling branch.
+    labels = zeros(Int, 6, 2)
+    labels[:, 1] = [0, 1, 2, 1, 1, 0]
+    labels[1, 2] = 1
+    source = ones(6, 2)
+    out = WWF.find_source_area_exits(dir, [CartesianIndex(1, 1)], labels, source; nlabels=3)
+    @test out.cells == CartesianIndex.([(2, 1), (3, 1), (1, 2)])
+    @test out.labels == [1, 2, 1]
+    @test out.flux == [3, 1, 1]
+    @test out.source_flux == [4, 1, 0]
+    @test out.visited_cells == 12
+    @test_throws ArgumentError WWF.find_source_area_exits(dir, [CartesianIndex(1, 1)], -labels, source)
+
+    # Duplicates are ignored; pits are accepted like sinks.
+    dup = WWF.find_source_area_exits(dir, CartesianIndex.([(1, 1), (1, 1)]), labels, source;
+                                     nlabels=3)
+    @test dup == out
+    pit = copy(dir); pit[1, 1] = WWF.PIT
+    @test WWF.find_source_area_exits(pit, [CartesianIndex(1, 1)], labels, source; nlabels=3) == out
+    # Non-sink cells (e.g. of a lake) are rejected.
+    @test_throws ArgumentError WWF.find_source_area_exits(dir, CartesianIndex.([(1, 1), (3, 1)]),
+                                                          labels, source)
+end

@@ -8,6 +8,44 @@ subglacial routing uncertainty (`make_fns_subglacial`). It implements the spatia
 uncertainty in the input fields using configurable Gaussian random fields (GRFs)
 which produce spatially correlated noise.
 
+## Minimal subaerial-routing example
+
+```@example randomly
+using WhereTheWaterFlows, CairoMakie
+using Statistics
+using Random; Random.seed!(42)
+
+WWFR = WhereTheWaterFlows.Randomly
+
+n = 80
+dx = 100.0
+x = range(-pi, pi, length=n)
+dem = sin.(x) .* cos.(x')
+source = fill(1e-3 / dx^2, size(dem))
+
+# specify uncertainty on input fields:
+dem_uc = WWFR.Uncertainty()  # fixed DEM
+source_uc = WWFR.Uncertainty(absuc=0.0, reluc=0.2, correlation_length=15 * dx) # uncertain source
+
+# Catchment defined by sink-cells which is tracked in the MC run
+ctch_sinks = [CartesianIndices((1:n, 1:1))[:]]
+
+# Setup MC-run
+(; model, sample, initialize, aggregate!, finalize!) = WWFR.make_fns_subaerial(dx,
+                                                 dem, dem_uc,
+                                                 source, source_uc,
+                                                 ctch_sinks)
+
+# run MC
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 100; progressmeter=false)
+
+# make a histogram of discharge in the catchment specified above
+mu, sd = mean(aggr.catchment_fluxes[1]), std(aggr.catchment_fluxes[1])
+hist(aggr.catchment_fluxes[1],
+     axis=(title  = "mean = $(round(mu, sigdigits=4)), std = $(round(sd, sigdigits=4))",
+     xlabel = "flux", ylabel="freq."))
+```
+
 ## Workflow
 
 Typical usage is:
@@ -19,7 +57,7 @@ Typical usage is:
 The key design idea is that `map_mc` is generic: it does not know anything
 about routing fields. It calls five functions you provide:
 
-- `sample()`: generate one stochastic input realization,
+- `sample(seed)`: generate the stochastic input realization for `seed`,
 - `model(args...)`: run one deterministic forward model,
 - `initialize()`: create fresh aggregate storage,
 - `aggregate!(aggr, output)`: accumulate one realization in place,
@@ -27,6 +65,49 @@ about routing fields. It calls five functions you provide:
 
 Both wrappers return the named tuple `(; model, sample, initialize, aggregate!, finalize!)`.
 Use named destructuring to select the callbacks needed by your workflow.
+
+## Output interpretation
+
+### Subareal aggregate outputs (`make_fns_subaerial`)
+For subaerial runs, aggregated outputs:
+
+- `areas_total`: Monte Carlo mean routed area/discharge field
+- `stream_length`: Monte Carlo mean stream-length field
+- `catchments`: per-sink occurrence frequency map (0-1)
+- `catchment_fluxes`: per-sink vectors of sample fluxes
+- `sample_seeds`: seed of each draw, see [Seeded sampling and replay](@ref SeededSampling)
+
+### [Subglacial aggregate outputs (`make_fns_subglacial`)](@id SubglAggr)
+
+The table below consolidates all fields produced by `aggr = map_mc(...)` when
+using `make_fns_subglacial`.
+
+| Field | Shape / type | Meaning | Reduction semantics |
+|---|---|---|---|
+| `aggr.areas_total` | `Matrix{Float32}` | Total routed discharge proxy [m^3/s] | Mean over samples |
+| `aggr.areas_extra` | `Matrix{Float32}` | Extra routed discharge from subglacial melt terms [m^3/s] | Mean over samples |
+| `aggr.melt_rate` | `Matrix{Float32}` | Dissipation + pressure-melt generation rate [m/s] | Mean over samples |
+| `aggr.lake_depth_fixed_surface` | `Matrix{Float32}` | Lake depth for fixed-surface assumption [m] | Mean over samples |
+| `aggr.lake_mask_fixed_surface` | `Matrix{Float32}` | Lake-occurrence frequency (depth `> min_lake_depth`) for fixed-surface case [0, 1] | Fraction over samples |
+| `aggr.lake_depth_free_surface` | `Matrix{Float32}` | Lake depth for free-surface assumption [m] | Mean over samples |
+| `aggr.lake_mask_free_surface` | `Matrix{Float32}` | Lake-occurrence frequency (depth `> min_lake_depth`) for free-surface case [0, 1] | Fraction over samples |
+| `aggr.sc_locs` | `Matrix{Float32}` | Supercooling occurrence frequency [0, 1] | Fraction over samples |
+| `aggr.kappas` | `Matrix{Float32}` | Mean supercooling deflection | Mean over samples |
+| `aggr.catchments` | `BlockArray{Float16,3}` by default (`nx x ny x n_groups`, `catchment_blocksize`-sized tiles); `Array{Float16,3}` with `catchment_storage=:dense` | Catchment-membership frequency for each `ctch_sinks` group [0, 1] | Fraction over samples |
+| `aggr.catchment_fluxes.total` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group total outlet flux [m^3/s] | Per-sample vectors (not averaged) |
+| `aggr.catchment_fluxes.dissipation` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group dissipation-melt flux contribution records [m^3/s] | Per-sample vectors (not averaged) |
+| `aggr.catchment_fluxes.pressmelt` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group pressure-melt flux contribution records [m^3/s] | Per-sample vectors (not averaged) |
+| `aggr.lake_vol_fixed_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (fixed-surface case) | Per-sample vector (not averaged) |
+| `aggr.lake_vol_free_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (free-surface case) | Per-sample vector (not averaged) |
+| `aggr.n_samples[]` | `Int` (`Ref`) | Number of Monte Carlo realizations accumulated | Final count |
+| `aggr.sample_seeds` | `Vector{UInt64}` (length `n_samples`) | Seed of each draw, see [Seeded sampling and replay](@ref SeededSampling) | Per-sample vector (added by `map_mc`) |
+
+Notes:
+
+- For `aggr.catchment_fluxes.*`, element `i` is the flux distribution for outlet
+  group `i`; each inner vector has length `aggr.n_samples`.
+- If `ctch_sinks` is empty, `aggr.catchments` has zero groups and
+  `aggr.catchment_fluxes.*` are empty vectors.
 
 ## Uncertainty model
 
@@ -83,9 +164,12 @@ Kernel choice:
 ## What can be configured
 
 High-level Monte Carlo controls:
-- `map_mc(model, sample, initialize, aggregate!, finalize!, n; progressmeter=true)`
+- `map_mc(model, sample, initialize, aggregate!, finalize!, n;
+  progressmeter=true, seed=nothing, seeds=nothing)`
 - `n`: number of realizations (`n <= 2048` enforced)
 - `progressmeter`: set `false` for quiet batch/CI runs
+- `seed`: seeds the stream of per-draw seeds (default: Julia's global RNG)
+- `seeds`: alternatively, the per-draw seeds themselves, e.g. to rerun selected draws
 
 Subaerial wrapper (`make_fns_subaerial`):
 - uncertain fields: `dem`, `source`
@@ -103,6 +187,37 @@ Subglacial wrapper (`make_fns_subglacial`):
 - catchment storage: `catchment_storage=:blocksparse` (default), or `:dense`
 - catchment tile size: `catchment_blocksize=50` (square tiles, `:blocksparse` only)
 
+## Practical guidance
+
+- Use `absuc` for additive error floors; `reluc` for proportional uncertainty.
+- Keep `correlation_length` meaningfully smaller than domain size (as a rule of
+  thumb, at least around 3x smaller than domain extent).
+- Use `map_mc(...; seed)` or `Random.seed!` for reproducible runs, and
+  [`aggr.sample_seeds`](@ref SeededSampling) to replay single draws.
+- Start with small `n` while validating model setup; scale up after checks.
+
+## Examples
+
+- `examples/wwfr-simple.jl`: quick start
+- `examples/randomly/source-uncertainty-sweep.jl`: source-vs-DEM uncertainty
+  comparison and sensitivity sweep
+- `examples/subglacially/ice-cap-full-workflow.jl`: subglacial deterministic+
+  Monte Carlo workflow, including sink discovery and `ctch_sinks`
+  partitioning for per-outlet flux distributions
+
+From the `examples/` environment:
+
+```julia
+include("wwfr-simple.jl")
+include("randomly/source-uncertainty-sweep.jl")
+include("subglacially/ice-cap-full-workflow.jl")
+```
+
+See also: [Examples](@ref ExamplesPage), [Subglacially](@ref SubglaciallyGuide), and
+[API Reference](@ref APIReference).
+
+# Details
+
 ## Why reduction is needed
 
 A Monte Carlo run can easily produce hundreds of large 2D outputs. Storing all
@@ -116,8 +231,9 @@ In WWFR wrappers, reduction happens in three stages:
 2. `aggregate!(aggr, sample_output)` updates aggregate values per realization.
 3. `finalize!(aggr)` finalizes (typically divides accumulated maps by `n`).
 
-`map_mc` calls initialization and finalization once each. It returns the original
-aggregate storage; return values from the two mutating callbacks are ignored.
+`map_mc` calls initialization and finalization once each and returns the aggregate
+storage extended by the per-draw seeds `sample_seeds`. Return values from the two
+mutating callbacks are ignored.
 
 ## How outputs are reduced
 
@@ -227,7 +343,7 @@ The built-in `make_fns_subaerial`/`make_fns_subglacial` are templates. If your
 model has different outputs, constraints, or diagnostics, define your own callbacks:
 
 - `model(args...)`
-- `sample()`
+- `sample(seed)`
 - `initialize()`
 - `aggregate!(aggr, out)`
 - `finalize!(aggr)`
@@ -238,7 +354,7 @@ Minimal skeleton:
 
 ```julia
 model(a, b) = my_forward_model(a, b)
-sample() = (draw_a(), draw_b())
+sample(seed) = (draw_a(WWFR.field_rng(seed, :a)), draw_b(WWFR.field_rng(seed, :b)))
 
 function initialize()
     return (sumfield = Ref(0.0), n = Ref(0))
@@ -258,109 +374,64 @@ end
 
 `initialize` creates storage once at the beginning of the Monte Carlo run.
 `aggregate!` updates it after each forward model evaluation, and `finalize!`
-normalizes the result at the end. Use mutable storage (arrays, `Ref`s, or a mutable
-struct) for values updated in place.
+normalizes the result at the end. `initialize` must return a named tuple; use mutable
+storage (arrays, `Ref`s, or a mutable struct) for values updated in place. `sample` must
+draw all its random numbers from RNGs made from `seed`, see
+[Seeded sampling and replay](@ref SeededSampling).
 
-`model` and `sample` must be thread-safe; aggregation is serialized.
+`map_mc` currently runs samples sequentially.
 
-## Minimal subaerial example
+## [Seeded sampling and replay](@id SeededSampling)
+
+`map_mc` gives each draw its own `UInt64` seed and calls `sample(seed)`. The seeds are
+stored in `aggr.sample_seeds` (in accumulation order, matching the per-sample flux
+vectors), so any draw can be replayed on its own. Continuing with the functions from
+above:
 
 ```@example randomly
-using WhereTheWaterFlows, CairoMakie
-using Statistics
-using Random; Random.seed!(42)
+# Replay draw 3 on its own
+replayed = model(sample(aggr.sample_seeds[3])...)
 
-WWFR = WhereTheWaterFlows.Randomly
-
-n = 80
-dx = 100.0
-x = range(-pi, pi, length=n)
-dem = sin.(x) .* cos.(x')
-source = fill(1e-3 / dx^2, size(dem))
-
-dem_uc = WWFR.Uncertainty()  # fixed DEM
-source_uc = WWFR.Uncertainty(absuc=0.0, reluc=0.2, correlation_length=15 * dx)
-
-ctch_sinks = [CartesianIndices((1:n, 1:1))[:]]
-
-(; model, sample, initialize, aggregate!, finalize!) = WWFR.make_fns_subaerial(dx,
-                                                 dem, dem_uc,
-                                                 source, source_uc,
-                                                 ctch_sinks)
-
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 100; progressmeter=false)
-
-mu, sd = mean(aggr.catchment_fluxes[1]), std(aggr.catchment_fluxes[1])
-hist(aggr.catchment_fluxes[1],
-     axis=(title  = "mean = $(round(mu, sigdigits=4)), std = $(round(sd, sigdigits=4))",
-     xlabel = "flux", ylabel="freq."))
+# Rerun a selection of draws; they reproduce those of the full run
+ids = [17, 3, 12]
+selected = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, length(ids);
+    seeds=aggr.sample_seeds[ids], progressmeter=false)
+@assert selected.catchment_fluxes[1] == aggr.catchment_fluxes[1][ids]
 ```
 
-## Output interpretation
+The seeds are nested in two levels:
 
-### Subareal aggregate outputs (`make_fns_subaerial`)
-For subaerial runs, aggregated outputs:
+1. The per-draw seeds are taken, before any sampling, from one stream: by default Julia's
+   global RNG (as seeded by `Random.seed!` above), or `Xoshiro(seed)` with
+   `map_mc(...; seed)`. So draw `k` gets the same seed whatever `n` is.
+2. Within a draw, each field gets its own RNG
+   [`WWFR.field_rng`](@ref WhereTheWaterFlows.Randomly.field_rng)`(seed, name)`, made
+   from the draw seed and the field name only. The names of the built-in wrappers are:
 
-- `areas_total`: Monte Carlo mean routed area/discharge field
-- `stream_length`: Monte Carlo mean stream-length field
-- `catchments`: per-sink occurrence frequency map (0-1)
-- `catchment_fluxes`: per-sink vectors of sample fluxes
+| Wrapper | Field names |
+|---|---|
+| `make_fns_subaerial` | `:dem, :source` |
+| `make_fns_subglacial` | `:surface, :bed, :floatfrac, :source` |
 
-### [Subglacial aggregate outputs (`make_fns_subglacial`)](@id SubglAggr)
+Thus a field's noise in draw `k` does not change when other uncertain fields are added or
+removed; this allows paired comparisons of runs that differ in one uncertain field.
+Changing `absuc` or `reluc` rescales the same noise. The same seed gives the same field
+only for the same grid, kernel, correlation length, precision and code/package versions,
+so record those along with the seeds. Zero uncertainty consumes no random numbers.
 
-The table below consolidates all fields produced by `aggr = map_mc(...)` when
-using `make_fns_subglacial`.
+A custom sampler takes the seed and makes its RNGs from it, for instance with `field_rng`:
 
-| Field | Shape / type | Meaning | Reduction semantics |
-|---|---|---|---|
-| `aggr.areas_total` | `Matrix{Float32}` | Total routed discharge proxy [m^3/s] | Mean over samples |
-| `aggr.areas_extra` | `Matrix{Float32}` | Extra routed discharge from subglacial melt terms [m^3/s] | Mean over samples |
-| `aggr.melt_rate` | `Matrix{Float32}` | Dissipation + pressure-melt generation rate [m/s] | Mean over samples |
-| `aggr.lake_depth_fixed_surface` | `Matrix{Float32}` | Lake depth for fixed-surface assumption [m] | Mean over samples |
-| `aggr.lake_mask_fixed_surface` | `Matrix{Float32}` | Lake-occurrence frequency (depth `> min_lake_depth`) for fixed-surface case [0, 1] | Fraction over samples |
-| `aggr.lake_depth_free_surface` | `Matrix{Float32}` | Lake depth for free-surface assumption [m] | Mean over samples |
-| `aggr.lake_mask_free_surface` | `Matrix{Float32}` | Lake-occurrence frequency (depth `> min_lake_depth`) for free-surface case [0, 1] | Fraction over samples |
-| `aggr.sc_locs` | `Matrix{Float32}` | Supercooling occurrence frequency [0, 1] | Fraction over samples |
-| `aggr.kappas` | `Matrix{Float32}` | Mean supercooling deflection | Mean over samples |
-| `aggr.catchments` | `BlockArray{Float16,3}` by default (`nx x ny x n_groups`, `catchment_blocksize`-sized tiles); `Array{Float16,3}` with `catchment_storage=:dense` | Catchment-membership frequency for each `ctch_sinks` group [0, 1] | Fraction over samples |
-| `aggr.catchment_fluxes.total` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group total outlet flux [m^3/s] | Per-sample vectors (not averaged) |
-| `aggr.catchment_fluxes.dissipation` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group dissipation-melt flux contribution records [m^3/s] | Per-sample vectors (not averaged) |
-| `aggr.catchment_fluxes.pressmelt` | `Vector{Vector{Float32}}` (length `n_groups`) | Per-group pressure-melt flux contribution records [m^3/s] | Per-sample vectors (not averaged) |
-| `aggr.lake_vol_fixed_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (fixed-surface case) | Per-sample vector (not averaged) |
-| `aggr.lake_vol_free_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (free-surface case) | Per-sample vector (not averaged) |
-| `aggr.n_samples[]` | `Int` (`Ref`) | Number of Monte Carlo realizations accumulated | Final count |
+```@example custom_seeded_sampling
+using WhereTheWaterFlows
+const WWFR = WhereTheWaterFlows.Randomly
 
-Notes:
-
-- For `aggr.catchment_fluxes.*`, element `i` is the flux distribution for outlet
-  group `i`; each inner vector has length `aggr.n_samples`.
-- If `ctch_sinks` is empty, `aggr.catchments` has zero groups and
-  `aggr.catchment_fluxes.*` are empty vectors.
-
-## Practical guidance
-
-- Use `absuc` for additive error floors; `reluc` for proportional uncertainty.
-- Keep `correlation_length` meaningfully smaller than domain size (as a rule of
-  thumb, at least around 3x smaller than domain extent).
-- Set `Random.seed!` before building samplers for reproducible runs.
-- Start with small `n` while validating model setup; scale up after checks.
-
-## Examples
-
-- `examples/wwfr-simple.jl`: quick start
-- `examples/randomly/source-uncertainty-sweep.jl`: source-vs-DEM uncertainty
-  comparison and sensitivity sweep
-- `examples/subglacially/ice-cap-full-workflow.jl`: subglacial deterministic+
-  Monte Carlo workflow, including sink discovery and `ctch_sinks`
-  partitioning for per-outlet flux distributions
-
-From the `examples/` environment:
-
-```julia
-include("wwfr-simple.jl")
-include("randomly/source-uncertainty-sweep.jl")
-include("subglacially/ice-cap-full-workflow.jl")
+sample(seed) = (randn(WWFR.field_rng(seed, :forcing)),)
+initialize() = (; values=Float64[])
+aggregate!(aggr, value) = push!(aggr.values, value)
+finalize!(aggr) = nothing
+aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, finalize!, 3;
+                   seed=42, progressmeter=false)
+@assert aggr.values[2] == only(sample(aggr.sample_seeds[2]))
 ```
 
-See also: [Examples](@ref ExamplesPage), [Subglacially](@ref SubglaciallyGuide), and
-[API Reference](@ref APIReference).
+

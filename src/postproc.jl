@@ -1,6 +1,7 @@
 # Misc post-processing functions
 
 export catchment, catchment!, catchments, catchment_flux, prune_catchments, fill_dem
+public find_source_area_exits
 
 """
     prune_catchments(catchments, minsize)
@@ -122,6 +123,83 @@ function catchment_flux(cellarea, c::Union{BitArray, AbstractMatrix{<:Bool}})
       total += cellarea[i]
     end
     return total
+end
+
+"""
+    find_source_area_exits(dir, sinks, labels, source; nlabels=maximum(labels))
+
+Find where the flow paths exit the given source areas.
+
+The source areas are given by `labels` (`1..nlabels`; `0` is no area). The source of each
+labelled cell is routed downstream to the last cell of its area on its flow path, i.e. to
+where the flow finally leaves that area. A path may leave an area and re-enter it; only
+the final exit counts. The routing itself is not changed, and only cells draining to one
+of the `sinks` are visited.
+
+# Arguments
+- `dir`: D8 flow directions.
+- `sinks`: cells where the flow paths end (`dir` is `SINK` or `PIT`), e.g. the `sinks`
+  returned by [`waterflows`](@ref) plus any remaining pits; duplicates are ignored.
+  Other cells, e.g. of a lake, are rejected: changes in which lake drains into which
+  would go unnoticed.
+- `labels`: integer source-area labels, same size as `dir`.
+- `source`: source per cell, same size as `dir`.
+- `nlabels`: number of source areas; set it to keep areas absent from `labels` in
+  `source_flux`.
+
+# Returns
+Named tuple with
+- `cells`, `labels`, `flux`: the exit cells, their source area and the flux leaving there.
+  An area typically has many exits; exits with zero flux are included.
+- `source_flux`: total source per area, equal to the sum of its exit fluxes.
+- `visited_cells`: number of cells visited, e.g. to check that `sinks` cover the grid.
+
+Note: the upstream walk is recursive, with depth up to the longest flow path. This may
+cause a stack overflow on very big catchments.
+"""
+function find_source_area_exits(dir::AbstractMatrix, sinks,
+                                labels::AbstractMatrix{<:Integer}, source::AbstractMatrix;
+                                nlabels=maximum(labels))
+    Base.require_one_based_indexing(dir, labels, source)
+    axes(dir) == axes(labels) == axes(source) ||
+        throw(DimensionMismatch("Directions, labels and source grids differ"))
+    0 <= minimum(labels) && maximum(labels) <= nlabels ||
+        throw(ArgumentError("Labels must lie between zero and nlabels"))
+    all(I -> dir[I] in (SINK, PIT), sinks) ||
+        throw(ArgumentError("All `sinks` must be sink or pit cells"))
+    T = float(eltype(source))
+    s = (;dir, labels, source,
+         exits=zeros(Int, nlabels), # per label: index into `cells` of the current exit
+         cells=CartesianIndex{2}[], regions=Int[], flux=T[], source_flux=zeros(T, nlabels))
+    visited = sum(I -> _find_source_area_exits!(s, I), unique(sinks); init=0)
+    return (;cells=s.cells, labels=s.regions, flux=s.flux,
+            source_flux=s.source_flux, visited_cells=visited)
+end
+
+function _find_source_area_exits!(s, I)
+    # Walk upstream (depth first) from the sink. The first cell of a label met on the
+    # way up is the last one on the way down: it becomes that label's exit for all
+    # upstream cells, until the walk returns past it.
+    label = s.labels[I]
+    is_exit = label > 0 && s.exits[label] == 0
+    if is_exit
+        push!(s.cells, I)
+        push!(s.regions, label)
+        push!(s.flux, 0)
+        s.exits[label] = length(s.cells)
+    end
+    if label > 0
+        s.flux[s.exits[label]] += s.source[I]
+        s.source_flux[label] += s.source[I]
+    end
+    visited = 1
+    for J in iterate_D9(I, s.dir)
+        if J != I && flowsinto(J, s.dir[J], I)
+            visited += _find_source_area_exits!(s, J)
+        end
+    end
+    is_exit && (s.exits[label] = 0) # sibling branches need their own exit
+    return visited
 end
 
 """
