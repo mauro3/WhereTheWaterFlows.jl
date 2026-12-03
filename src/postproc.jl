@@ -136,14 +136,12 @@ where the flow finally leaves that area. A path may leave an area and re-enter i
 the final exit counts. The routing itself is not changed, and only cells draining to one
 of the `sinks` are visited.
 
-A flow path ends at the first of the `sinks` it reaches. Thus, as for [`catchment`](@ref),
-`sinks` can also be any set of cells, e.g. those of a lake, and the result does not
-depend on their order.
-
 # Arguments
 - `dir`: D8 flow directions.
-- `sinks`: cells where the flow paths end (e.g. the `sinks` returned by
-  [`waterflows`](@ref), plus any remaining pits, or lake cells); duplicates are ignored.
+- `sinks`: cells where the flow paths end (`dir` is `SINK` or `PIT`), e.g. the `sinks`
+  returned by [`waterflows`](@ref) plus any remaining pits; duplicates are ignored.
+  Other cells, e.g. of a lake, are rejected: changes in which lake drains into which
+  would go unnoticed.
 - `labels`: integer source-area labels, same size as `dir`.
 - `source`: source per cell, same size as `dir`.
 - `nlabels`: number of source areas; set it to keep areas absent from `labels` in
@@ -152,7 +150,7 @@ depend on their order.
 # Returns
 Named tuple with
 - `cells`, `labels`, `flux`: the exit cells, their source area and the flux leaving there.
-  An area can have several exits; exits with zero flux are included.
+  An area typically has many exits; exits with zero flux are included.
 - `source_flux`: total source per area, equal to the sum of its exit fluxes.
 - `visited_cells`: number of cells visited, e.g. to check that `sinks` cover the grid.
 
@@ -167,12 +165,10 @@ function find_source_area_exits(dir::AbstractMatrix, sinks,
         throw(DimensionMismatch("Directions, labels and source grids differ"))
     0 <= minimum(labels) && maximum(labels) <= nlabels ||
         throw(ArgumentError("Labels must lie between zero and nlabels"))
+    all(I -> dir[I] in (SINK, PIT), sinks) ||
+        throw(ArgumentError("All `sinks` must be sink or pit cells"))
     T = float(eltype(source))
-    is_sink = falses(size(dir))
-    for I in sinks
-        is_sink[I] = true
-    end
-    s = (;dir, labels, source, is_sink,
+    s = (;dir, labels, source,
          exits=zeros(Int, nlabels), # per label: index into `cells` of the current exit
          cells=CartesianIndex{2}[], regions=Int[], flux=T[], source_flux=zeros(T, nlabels))
     visited = sum(I -> _find_source_area_exits!(s, I), unique(sinks); init=0)
@@ -198,8 +194,7 @@ function _find_source_area_exits!(s, I)
     end
     visited = 1
     for J in iterate_D9(I, s.dir)
-        # another sink ends the paths through it: it is walked from itself
-        if J != I && !s.is_sink[J] && flowsinto(J, s.dir[J], I)
+        if J != I && flowsinto(J, s.dir[J], I)
             visited += _find_source_area_exits!(s, J)
         end
     end
