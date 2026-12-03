@@ -108,7 +108,8 @@ mask = trues(size(surfdem))
                                                   basal_melt, basal_melt_uc,
                                                   ctch_sinks;
                                                   mask)
-@time aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 10);
+@time aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 10);
+finalize!(aggr)
 WWF.plt_area(x, y, aggr.areas_total; sinks)
 WWF.plt_area(x, y, aggr.lake_depth_free_surface; prefn=x->x)
 # WWF.plt_area(x, y, aggr.sc_locs, prefn=x->x)

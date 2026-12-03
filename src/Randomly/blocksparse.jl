@@ -6,7 +6,7 @@ using FillArrays: Zeros
 const _CATCHMENT_BLOCKSIZE = 50
 
 function _catchment_blocksize(blocksize)
-    (blocksize isa Integer && blocksize > 0) || throw(ArgumentError(
+    !(blocksize isa Integer && blocksize > 0) && throw(ArgumentError(
         "catchment_blocksize must be a positive integer"))
     return Int(blocksize)
 end
@@ -23,7 +23,7 @@ for `:dense` storage.
 """
 function _init_catchments(sz, ngroups, storage; blocksize=_CATCHMENT_BLOCKSIZE)
     storage === :dense && return zeros(Float16, sz..., ngroups)
-    storage === :blocksparse || throw(ArgumentError(
+    storage !== :blocksparse && throw(ArgumentError(
         "catchment_storage must be :blocksparse or :dense"))
     blocksize = _catchment_blocksize(blocksize)
     rows = [min(blocksize, sz[1]-i+1) for i in 1:blocksize:sz[1]]
@@ -46,7 +46,7 @@ end
 Add one at each true mask cell, allocating only newly occupied sparse blocks.
 """
 function _accumulate_catchment!(layer, mask)
-    size(layer) == size(mask) || throw(DimensionMismatch("Aggregate and mask sizes differ"))
+    size(layer) != size(mask) && throw(DimensionMismatch("Aggregate and mask sizes differ"))
     for i in Base.LogicalIndex{Int}(vec(mask))
         layer[i] += one(eltype(layer))
     end
@@ -59,7 +59,7 @@ function _accumulate_catchment!(counts::AbstractArray{T,3}, mask, group) where T
 end
 
 function _accumulate_catchment!(counts::BlockArray{T,3}, mask, group) where T
-    size(counts)[1:2] == size(mask) || throw(DimensionMismatch("Aggregate and mask sizes differ"))
+    size(counts)[1:2] != size(mask) && throw(DimensionMismatch("Aggregate and mask sizes differ"))
     checkbounds(counts, :, :, group)
     tiles = blocks(counts)
     nx = size(counts, 1)
@@ -96,7 +96,7 @@ Divide catchment counts in place, leaving lazy zero blocks unallocated.
 _normalize_catchments!(counts, n) = (counts ./= n)
 function _normalize_catchments!(counts::BlockArray{T,3}, n) where T
     for tile in blocks(counts)
-        tile isa Zeros || _normalize_catchment_tile!(tile, n)
+        !(tile isa Zeros) && _normalize_catchment_tile!(tile, n)
     end
     return counts
 end
@@ -104,4 +104,20 @@ end
 function _normalize_catchment_tile!(tile::Array{T,3}, n) where T
     tile ./= n
     return nothing
+end
+
+"""
+    _add!(a, b)
+
+Add the sums or counts `b` to `a`; sparse storage tile by tile, keeping lazy zero blocks.
+"""
+_add!(a, b) = (a .+= b; a)
+function _add!(a::BlockArray, b::BlockArray)
+    ta, tb = blocks(a), blocks(b)
+    size(ta) != size(tb) && throw(DimensionMismatch("Catchment block layouts differ"))
+    for I in eachindex(ta, tb)
+        tb[I] isa Zeros && continue
+        ta[I] = ta[I] isa Zeros ? copy(tb[I]) : (ta[I] .+= tb[I])
+    end
+    return a
 end

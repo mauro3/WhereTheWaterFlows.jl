@@ -8,7 +8,7 @@ include("catchments.jl")
 
 function test_against_reference(relpath::AbstractString, value)
     path = joinpath(@__DIR__, relpath)
-    isfile(path) || error("Missing reference file: $relpath")
+    !isfile(path) && error("Missing reference file: $relpath")
     @test strip(read(path, String)) == strip(string(value))
 end
 
@@ -134,7 +134,8 @@ end
     @test fields.source === source
     @test all(iszero,noice.routing.area.dissipation_melt_rate)
     current_sample(_) = (bed,bed,ones(7,9),source)
-    aggr = WWFR.map_mc(model,current_sample,initialize,aggregate!,finalize!,2;progressmeter=false)
+    aggr = WWFR.map_mc(model,current_sample,initialize,aggregate!,2;progressmeter=false)
+    finalize!(aggr)
     @test all(iszero,aggr.melt_rate)
     @test aggr.areas_total ≈ plain.area rtol=1e-6
     @test aggr.n_samples[]==2

@@ -125,3 +125,26 @@ end
     @test_throws ArgumentError WWF.find_source_area_exits(dir, CartesianIndex.([(1, 1), (3, 1)]),
                                                           labels, source)
 end
+
+@testset "outlet_labels and find_hinges" begin
+    # 1×6 strip; routing a: cells 1-3 → sink 1, 4-6 → sink 6; routing b: divide moved to 2|3.
+    left, right = WWF.ind2dir(CartesianIndex(0, -1)), WWF.ind2dir(CartesianIndex(0, 1))
+    route(k) = reshape([j == 1 || j == 6 ? WWF.SINK : j <= k ? left : right for j in 1:6], 1, 6)
+    sinks = CartesianIndex.([(1, 1), (1, 6)])
+    outlets = [[sinks[1]], [sinks[2]]]
+    # catchment colours `c` as from `waterflows`: colour k drains to sinks[k]
+    routing(k) = (; dir=route(k), sinks, labels=WWF.outlet_labels([j <= k ? 1 : 2 for _ in 1:1, j in 1:6], sinks, outlets))
+    a, b = routing(3), routing(2)
+    @test vec(a.labels) == [1, 1, 1, 2, 2, 2] && vec(b.labels) == [1, 1, 2, 2, 2, 2]
+    @test eltype(a.labels) == UInt8
+    source = fill(2.0, 1, 6)
+    h = WWF.find_hinges(a, b, source; nout=2)
+    @test h.switched == 2              # cell 3 switches from outlet 1 to 2
+    @test h.cells == CartesianIndex.([(1, 3), (1, 3)])  # it leaves cell 3 left in a, right in b
+    @test h.flux == [2, 2] && h.from == [1, 1] && h.to == [2, 2] && h.state == [1, 2]
+    # no switch: no hinges
+    @test isempty(WWF.find_hinges(a, a, source).cells)
+    # outlet cells must be sinks; unlabelled colours (pits) get 0
+    @test_throws ArgumentError WWF.outlet_labels(ones(Int, 1, 6), sinks, [[CartesianIndex(1, 3)]])
+    @test WWF.outlet_labels([1 2 3], sinks, outlets[1:1]) == UInt8[1 0 0]
+end

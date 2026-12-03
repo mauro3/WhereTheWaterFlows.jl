@@ -45,7 +45,8 @@ using Test, WhereTheWaterFlows
     (; model, sample, initialize, aggregate!, finalize!) = WWFR.make_fns_subglacial(200., surf, fixed, bed, fixed,
         ff, fixed, source, fixed, groups; gamma=0.)
     out = model(sample()...)
-    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 2; progressmeter=false)
+    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 2; progressmeter=false)
+    finalize!(aggr)
     @test eltype(aggr.catchments) == Float16
     for i in eachindex(groups)
         @test aggr.catchments[:,:,i] == out[2].sink_catchments.masks[i]

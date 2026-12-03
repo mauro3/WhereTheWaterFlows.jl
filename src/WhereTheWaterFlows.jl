@@ -303,7 +303,7 @@ function waterflows(dem,
         flowdir_fn(dem, bnd_as_sink, nan_as_sink, extra_sinks, extra_barriers)
 
     Base.require_one_based_indexing((cellarea isa Tuple ? cellarea : (cellarea,))...)
-    all(ca -> size(ca) == size(dir), cellarea isa Tuple ? cellarea : (cellarea,)) ||
+    !all(ca -> size(ca) == size(dir), cellarea isa Tuple ? cellarea : (cellarea,)) &&
         throw(DimensionMismatch("Each cellarea grid must have the same size as the DEM"))
 
     if drain_pits && isempty(sinks)
@@ -549,7 +549,7 @@ function drainpits!(dir, nin, nout, sinks, pits, ctch, bnds, dem)
 
         # update pits
         deleteat!(no_offset_view(pits), no_offset_view(pits_to_delete))
-        length(pits) < npits || error("Pit drainage made no progress; $(length(pits)) pits remain")
+        length(pits) >= npits && error("Pit drainage made no progress; $(length(pits)) pits remain")
         npits = length(pits)
 
         # update bnds: re-use the bnds-vector to reduce allocations:

@@ -27,15 +27,15 @@ function parse_common_args(
             exit(0)
         elseif arg == "--mode"
             i += 1
-            i <= length(args) || error("Missing value for --mode")
+            i > length(args) && error("Missing value for --mode")
             mode = lowercase(args[i])
         elseif arg == "--dataset"
             i += 1
-            i <= length(args) || error("Missing value for --dataset")
+            i > length(args) && error("Missing value for --dataset")
             dataset = lowercase(args[i])
         elseif arg == "--runs"
             i += 1
-            i <= length(args) || error("Missing value for --runs")
+            i > length(args) && error("Missing value for --runs")
             runs = parse(Int, args[i])
         else
             error("Unknown argument: $arg")
@@ -43,8 +43,8 @@ function parse_common_args(
         i += 1
     end
 
-    mode in ("real", "mock") || error("--mode must be real or mock")
-    dataset in ("small", "large") || error("--dataset must be small or large")
+    mode ∉ ("real", "mock") && error("--mode must be real or mock")
+    dataset ∉ ("small", "large") && error("--dataset must be small or large")
 
     if isnothing(runs)
         if mode == "mock" && !isnothing(mock_default_runs)
@@ -55,7 +55,7 @@ function parse_common_args(
     end
 
     isnothing(runs) && error("No default runs configured for this mode")
-    runs >= 1 || error("--runs must be >= 1")
+    runs < 1 && error("--runs must be >= 1")
 
     return (; mode, dataset, runs)
 end

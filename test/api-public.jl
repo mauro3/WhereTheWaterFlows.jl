@@ -14,6 +14,7 @@ const WWFR = WWF.Randomly
         :plt_dir, :plt_dir!, :plt_area, :plt_area!, :plt_sinks, :plt_sinks!,
         :plt_bnds, :plt_bnds!, :plt_catchments, :plt_catchments!, :plt_it))
     for name in (:Subglacially, :Randomly, :PIT, :SINK, :BARRIER, :find_source_area_exits,
+                 :outlet_labels, :find_hinges,
                  :dir2ind, :dir2vec, :ind2dir, :showme)
         @test Base.ispublic(WWF, name)
         @test !Base.isexported(WWF, name)
@@ -25,7 +26,7 @@ const WWFR = WWF.Randomly
 end
 
 @testset "Submodule public API" begin
-    @test Set(filter(name -> Base.isexported(WWFR, name), names(WWFR))) == Set((:Randomly, :Uncertainty, :map_mc,
+    @test Set(filter(name -> Base.isexported(WWFR, name), names(WWFR))) == Set((:Randomly, :Uncertainty, :map_mc, :combine!,
         :make_fns_subaerial, :make_fns_subglacial, :gaussian_kernel, :exponential_kernel))
     @test Base.ispublic(WWFR, :field_rng) && !Base.isexported(WWFR, :field_rng)
     @test Set(filter(name -> Base.isexported(WWFS, name), names(WWFS))) == Set((:Subglacially, :waterflows_subglacial,

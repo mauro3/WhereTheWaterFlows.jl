@@ -56,7 +56,7 @@ end
     sample(seed) = (seed,)
     initialize() = (;values=UInt64[])
     aggregate!(aggr, value) = push!(aggr.values, value)
-    run(n; kw...) = WWFR.map_mc(identity, sample, initialize, aggregate!, identity, n;
+    run(n; kw...) = WWFR.map_mc(identity, sample, initialize, aggregate!, n;
                                 progressmeter=false, kw...)
     a = run(5; seed=42)
     @test a.sample_seeds isa Vector{UInt64}
@@ -70,15 +70,13 @@ end
     Random.seed!(7)
     @test run(3).sample_seeds == b.sample_seeds # global RNG reproduces the run
     @test run(3).sample_seeds != b.sample_seeds
-    c = run(2; seeds=a.sample_seeds[[4, 2]])
-    @test c.sample_seeds == c.values == a.sample_seeds[[4, 2]]
+    @test a.runs == [(; seed=UInt64(42), n=5)] && only(b.runs).n == 3 # the run, also with a picked seed
 
-    @test_throws ArgumentError run(2; seed=1, seeds=a.sample_seeds[1:2])
-    @test_throws DimensionMismatch run(3; seeds=a.sample_seeds[1:2])
     @test_throws ArgumentError WWFR.map_mc(identity, sample, () -> UInt64[],
-        aggregate!, identity, 1; progressmeter=false)
+        aggregate!, 1; progressmeter=false)
     @test_throws ArgumentError WWFR.map_mc(identity, sample, () -> (;sample_seeds=UInt64[]),
-        aggregate!, identity, 1; progressmeter=false)
+        aggregate!, 1; progressmeter=false)
+    @test_throws InexactError run(1; seed=-1)
 end
 
 @testset "Seeded routing samples and replay" begin
@@ -125,8 +123,9 @@ end
         @test build(source_uc;gamma=-0.31).sample(seed73) == sample73
 
         aggr = WWFR.map_mc(fns.model, fns.sample, fns.initialize,
-            fns.aggregate!, fns.finalize!, 3; seed=42, progressmeter=false)
+            fns.aggregate!, 3; seed=42, progressmeter=false)
         @test aggr.n_samples[] == length(aggr.sample_seeds) == 3
+        fns.finalize!(aggr)
         # Compare each recorded flux and the final maps to independent direct replay.
         manual = fns.initialize()
         for s in aggr.sample_seeds
@@ -135,7 +134,7 @@ end
         fns.finalize!(manual)
         for key in keys(manual)
             a, b = getproperty(aggr, key), getproperty(manual, key)
-            if key == :n_samples
+            if a isa Ref
                 @test a[] == b[]
             elseif key == :catchments
                 @test Array(a) == Array(b)
@@ -143,11 +142,6 @@ end
                 @test isequal(a, b)
             end
         end
-        reversed = WWFR.map_mc(fns.model, fns.sample, fns.initialize,
-            fns.aggregate!, fns.finalize!, 3; seeds=reverse(aggr.sample_seeds),
-            progressmeter=false)
-        fluxes(a) = kind == :subaerial ? a.catchment_fluxes : a.catchment_fluxes.total
-        @test fluxes(reversed) == reverse.(fluxes(aggr))
         buffer = IOBuffer()
         serialize(buffer, aggr)
         seekstart(buffer)

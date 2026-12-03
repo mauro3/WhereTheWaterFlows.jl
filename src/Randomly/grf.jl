@@ -13,7 +13,7 @@ This is useful for optimization in FFT operations, which are more efficient on s
 function find_next_2357(n::Integer)
     while true
         for f in reverse(collect(factor(n)))
-            f[1] in (2, 3, 5, 7) || break
+            f[1] ∉ (2, 3, 5, 7) && break
             f[1]>7 && break
             return n
         end

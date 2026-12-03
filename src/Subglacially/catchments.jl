@@ -255,7 +255,7 @@ Determine if I is in region :inside (within mask minus gl-cells) or
 in :outside (where mask==false). I outside size(mask) returns false.
 """
 function in_region(I::CI, g::Set, mask, region::Symbol)
-    checkbounds(Bool, mask, I) || return false
+    !checkbounds(Bool, mask, I) && return false
     return region == :inside ? mask[I] && !(I in g) : !mask[I]
 end
 
@@ -315,8 +315,8 @@ function step_gl(previous::CI, I::CI, g::Set, mask; region=:inside, side=:left, 
         region == :inside && !hugging && break
         for n in 1:length(offsets)
             J = I + offsets[mod1(back + turn * n, length(offsets))]
-            J in g && !(J in visited) || continue
-            touches_side(I, J, boundary, mask, region, side) == hugging || continue
+            (J ∉ g || J in visited) && continue
+            touches_side(I, J, boundary, mask, region, side) != hugging && continue
             return J
         end
     end
@@ -343,7 +343,7 @@ function trace_inside(g::Set, mask, start::CI, side::Symbol, previous::CI;
         (J === nothing || J == previous || (I, J) in steps) && break
         push!(steps, (I, J))
         # Store both trace directions with interior on the left.
-        traversed === nothing || push!(traversed, side == :left ? (I, J) : (J, I))
+        traversed !== nothing && push!(traversed, side == :left ? (I, J) : (J, I))
         push!(path, J)
         previous, I = I, J
     end
@@ -366,8 +366,8 @@ function walk_gl_inside(gl::AbstractVector, mask, start=first(gl); boundary=Set(
     # Do
     # 
     g = Set(gl)
-    start in g || error("Start is not on the grounding line: $start")
-    any(d -> in_region(start + d, boundary, mask, :inside), D8_POS) ||
+    start ∉ g && error("Start is not on the grounding line: $start")
+    !any(d -> in_region(start + d, boundary, mask, :inside), D8_POS) &&
         error("Start does not touch interior: $start")
     # Choose a real seed edge before tracing, so the incoming cell is never invented.
     previous = start + first(D4_POS)
@@ -397,7 +397,7 @@ See also [`walk_gl`](@ref), [`walk_gl_inside`](@ref).
 """
 function walk_gl_outside(gl, mask, start=first(gl))
     g = Set(gl)
-    start in g || error("Start is not on the grounding line: $start")
+    start ∉ g && error("Start is not on the grounding line: $start")
     path, visited = [start], Set([start])
     stack = [(start + first(D8_POS), start)]
     while !isempty(stack)
@@ -411,7 +411,7 @@ function walk_gl_outside(gl, mask, start=first(gl))
             push!(stack, (I, J))
         end
     end
-    length(path) == length(g) || error("GL is not D8-connected from $start")
+    length(path) != length(g) && error("GL is not D8-connected from $start")
     return path
 end
 
@@ -442,11 +442,11 @@ function walk_gl(gl, mask, start=first(gl); cull_inside=true, boundary=Set(gl))
     walks = Vector{CI}[]
     traversed = Set{Tuple{CI, CI}}()
     for I in outside
-        any(d -> in_region(I + d, boundary, mask, :inside), D8_POS) || continue
+        !any(d -> in_region(I + d, boundary, mask, :inside), D8_POS) && continue
         for d in D4_POS
             J = I + d
-            J in g && !((I, J) in traversed) || continue
-            touches_side(I, J, boundary, mask, :inside, :left) || continue
+            (J ∉ g || (I, J) in traversed) && continue
+            !touches_side(I, J, boundary, mask, :inside, :left) && continue
             push!(traversed, (I, J))
             forward = trace_inside(g, mask, J, :left, I; traversed, boundary)
             backward = trace_inside(g, mask, I, :right, J; traversed, boundary)
@@ -458,7 +458,7 @@ function walk_gl(gl, mask, start=first(gl); cull_inside=true, boundary=Set(gl))
     covered = Set(Iterators.flatten(walks))
     for I in outside
         I in covered && continue
-        any(d -> in_region(I + d, boundary, mask, :inside), D8_POS) || continue
+        !any(d -> in_region(I + d, boundary, mask, :inside), D8_POS) && continue
         push!(walks, [I])
     end
     inside = cull_inside ? (isempty(walks) ? CI[] : argmax(length, walks)) : walks

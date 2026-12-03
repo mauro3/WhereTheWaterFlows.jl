@@ -37,7 +37,8 @@ ctch_sinks = [CartesianIndices((1:n, 1:1))[:]]
                                                  ctch_sinks)
 
 # run MC
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 100; progressmeter=false)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 100; progressmeter=false)
+finalize!(aggr)
 
 # make a histogram of discharge in the catchment specified above
 mu, sd = mean(aggr.catchment_fluxes[1]), std(aggr.catchment_fluxes[1])
@@ -52,10 +53,13 @@ Typical usage is:
 
 1. define uncertainty models for uncertain fields,
 2. build `model`, `sample`, `initialize`, `aggregate!`, and `finalize!` with `make_fns_*`,
-3. run Monte Carlo with `map_mc`.
+3. run Monte Carlo with `map_mc`, possibly in several runs merged with `combine!`
+   (see [Long runs](@ref LongRuns)),
+4. call `finalize!(aggr)` once, when done.
 
 The key design idea is that `map_mc` is generic: it does not know anything
-about routing fields. It calls five functions you provide:
+about routing fields. It calls four functions you provide; the fifth, `finalize!`,
+you call yourself:
 
 - `sample(seed)`: generate the stochastic input realization for `seed`,
 - `model(args...)`: run one deterministic forward model,
@@ -76,6 +80,8 @@ For subaerial runs, aggregated outputs:
 - `catchments`: per-sink occurrence frequency map (0-1)
 - `catchment_fluxes`: per-sink vectors of sample fluxes
 - `sample_seeds`: seed of each draw, see [Seeded sampling and replay](@ref SeededSampling)
+- `finalized[]`: whether `finalize!` was called
+- `hinge`, `hinge_pairs` (with `hinges=true`): as for the subglacial wrapper below
 
 ### [Subglacial aggregate outputs (`make_fns_subglacial`)](@id SubglAggr)
 
@@ -101,6 +107,9 @@ using `make_fns_subglacial`.
 | `aggr.lake_vol_free_surface` | `Vector{Float32}` (length `n_samples`) | Lake volume [m^3]: `dx^2` times the sum of full depths `> min_lake_depth` (free-surface case) | Per-sample vector (not averaged) |
 | `aggr.n_samples[]` | `Int` (`Ref`) | Number of Monte Carlo realizations accumulated | Final count |
 | `aggr.sample_seeds` | `Vector{UInt64}` (length `n_samples`) | Seed of each draw, see [Seeded sampling and replay](@ref SeededSampling) | Per-sample vector (added by `map_mc`) |
+| `aggr.finalized[]` | `Bool` (`Ref`) | Whether `finalize!` was called | Set by `finalize!` |
+| `aggr.hinge` | `Matrix{Float32}` (`hinges=true` only) | Flux leaving contested areas per cell [m^3/s] | Mean over the draws of all pairs |
+| `aggr.hinge_pairs` | `Vector` of [`find_hinges`](@ref WhereTheWaterFlows.find_hinges) results (`hinges=true` only) | Hinge exits of each draw pair | Per-pair vector (not averaged) |
 
 Notes:
 
@@ -164,17 +173,20 @@ Kernel choice:
 ## What can be configured
 
 High-level Monte Carlo controls:
-- `map_mc(model, sample, initialize, aggregate!, finalize!, n;
-  progressmeter=true, seed=nothing, seeds=nothing)`
+- `map_mc(model, sample, initialize, aggregate!, n;
+  progressmeter=true, seed=nothing, aggr=nothing, checkpoint=nothing, checkpoint_every=20)`
 - `n`: number of realizations (`n <= 2048` enforced)
 - `progressmeter`: set `false` for quiet batch/CI runs
-- `seed`: seeds the stream of per-draw seeds (default: Julia's global RNG)
-- `seeds`: alternatively, the per-draw seeds themselves, e.g. to rerun selected draws
+- `seed`: the run's seed, seeding the stream of per-draw seeds (default: picked with
+  Julia's global RNG); stored with the number of draws in `aggr.runs`
+- `checkpoint`, `checkpoint_every`: save the aggregate to a file every so many draws,
+  and continue from it
 
 Subaerial wrapper (`make_fns_subaerial`):
 - uncertain fields: `dem`, `source`
 - routing controls: `drain_pits`, `bnd_as_sink`, `nan_as_sink`
 - sink groups for aggregation: `ctch_sinks`
+- hinges between draw pairs: `hinges=true` (see [Long runs](@ref LongRuns))
 - catchment storage: `catchment_storage=:blocksparse` (default), or `:dense`
 - catchment tile size: `catchment_blocksize=50` (square tiles, `:blocksparse` only)
 
@@ -184,6 +196,7 @@ Subglacial wrapper (`make_fns_subglacial`):
     `make_fns_subglacial` requires `floatfrac` to be an array.
 - physical controls: `gamma`, `rhow`, `rhoi`
 - processing controls: `mask`, `ctch_sinks`, `min_lake_depth`
+- hinges between draw pairs: `hinges=true` (see [Long runs](@ref LongRuns))
 - catchment storage: `catchment_storage=:blocksparse` (default), or `:dense`
 - catchment tile size: `catchment_blocksize=50` (square tiles, `:blocksparse` only)
 
@@ -232,7 +245,7 @@ In WWFR wrappers, reduction happens in three stages:
 3. `finalize!(aggr)` finalizes (typically divides accumulated maps by `n`).
 
 `map_mc` calls initialization and finalization once each and returns the aggregate
-storage extended by the per-draw seeds `sample_seeds`. Return values from the two
+storage extended by the per-draw seeds `sample_seeds` and the run's `(; seed, n)` in `runs`. Return values from the two
 mutating callbacks are ignored.
 
 ## How outputs are reduced
@@ -348,7 +361,7 @@ model has different outputs, constraints, or diagnostics, define your own callba
 - `aggregate!(aggr, out)`
 - `finalize!(aggr)`
 
-then call `map_mc(model, sample, initialize, aggregate!, finalize!, n)`.
+then call `map_mc(model, sample, initialize, aggregate!, n)`.
 
 Minimal skeleton:
 
@@ -381,6 +394,39 @@ draw all its random numbers from RNGs made from `seed`, see
 
 `map_mc` currently runs samples sequentially.
 
+To use [`combine!`](@ref WhereTheWaterFlows.Randomly.combine!) with a custom
+aggregate, follow its convention: arrays with two or more dimensions and numeric `Ref`s
+hold sums, vectors hold per-draw records.
+
+## [Long runs: checkpoints, combining and hinges](@id LongRuns)
+
+`map_mc` returns the aggregate unfinalized, i.e. with sums and counts. Thus runs can be
+continued and merged, and `finalize!` is called once at the end; a second call errors.
+
+- **Checkpoints**: `map_mc(...; checkpoint="run.jls")` saves the aggregate every
+  `checkpoint_every` draws. After an interrupt (e.g. Ctrl-C), the same call continues from
+  the checkpoint, with the run's seed (`aggr.runs`); a larger `n` runs more draws.
+  `deserialize("run.jls")` gives the draws done so far. An aggregate in memory continues
+  the same way: `map_mc(..., 200; aggr)` adds draws up to 200 to `aggr` in place.
+- **Combining**: `combine!(a, b)` adds run `b` to `a`, e.g. two halves run separately or
+  on different machines. Give the runs different seeds; `runs` then lists both, with
+  their numbers of draws, in the order of `sample_seeds`.
+
+```@example randomly
+a = WWFR.map_mc(model, sample, initialize, aggregate!, 10; seed=1, progressmeter=false)
+b = WWFR.map_mc(model, sample, initialize, aggregate!, 10; seed=2, progressmeter=false)
+WWFR.combine!(a, b)
+finalize!(a)
+a.n_samples[]
+```
+
+- **Hinges**: with `hinges=true`, the wrappers pair the draws (1,2), (3,4), ... and
+  record where the water switching outlet between the two draws of a pair leaves its
+  contested area, see [`find_hinges`](@ref WhereTheWaterFlows.find_hinges). The outlets
+  are the `ctch_sinks`, so they must consist of sink cells; the baseline `source` is used.
+  `hinge_pairs` holds the result of each pair. Pairs must not span runs, so with hinges
+  `combine!` only takes runs with an even number of draws.
+
 ## [Seeded sampling and replay](@id SeededSampling)
 
 `map_mc` gives each draw its own `UInt64` seed and calls `sample(seed)`. The seeds are
@@ -392,18 +438,18 @@ above:
 # Replay draw 3 on its own
 replayed = model(sample(aggr.sample_seeds[3])...)
 
-# Rerun a selection of draws; they reproduce those of the full run
-ids = [17, 3, 12]
-selected = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, length(ids);
-    seeds=aggr.sample_seeds[ids], progressmeter=false)
-@assert selected.catchment_fluxes[1] == aggr.catchment_fluxes[1][ids]
+# It reproduces the recorded catchment flux of draw 3
+single = initialize()
+aggregate!(single, replayed)
+@assert single.catchment_fluxes[1] == aggr.catchment_fluxes[1][3:3]
 ```
 
 The seeds are nested in two levels:
 
-1. The per-draw seeds are taken, before any sampling, from one stream: by default Julia's
-   global RNG (as seeded by `Random.seed!` above), or `Xoshiro(seed)` with
-   `map_mc(...; seed)`. So draw `k` gets the same seed whatever `n` is.
+1. The per-draw seeds are taken, before any sampling, from the stream `Xoshiro(seed)` of
+   the run's seed (`map_mc(...; seed)`, stored in `aggr.runs`; picked with Julia's
+   global RNG if not given, here as seeded by `Random.seed!` above). So draw `k` gets the
+   same seed whatever `n` is.
 2. Within a draw, each field gets its own RNG
    [`WWFR.field_rng`](@ref WhereTheWaterFlows.Randomly.field_rng)`(seed, name)`, made
    from the draw seed and the field name only. The names of the built-in wrappers are:
@@ -428,8 +474,7 @@ const WWFR = WhereTheWaterFlows.Randomly
 sample(seed) = (randn(WWFR.field_rng(seed, :forcing)),)
 initialize() = (; values=Float64[])
 aggregate!(aggr, value) = push!(aggr.values, value)
-finalize!(aggr) = nothing
-aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, finalize!, 3;
+aggr = WWFR.map_mc(identity, sample, initialize, aggregate!, 3;
                    seed=42, progressmeter=false)
 @assert aggr.values[2] == only(sample(aggr.sample_seeds[2]))
 ```

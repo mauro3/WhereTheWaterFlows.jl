@@ -240,7 +240,8 @@ floatfrac_arr = fill(Float32(1.0), nx, ny)
 # 20 samples is deliberately small for quick execution.
 # Use 50–200 samples for stable statistics in production.
 n_samples = 20
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, n_samples)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, n_samples)
+finalize!(aggr)
 
 println("Samples completed:            ", aggr.n_samples[])
 println("Mean max discharge [m³/s]:    ",

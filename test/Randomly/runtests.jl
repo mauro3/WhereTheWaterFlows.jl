@@ -25,13 +25,17 @@ const WWF = WhereTheWaterFlows
             aggr.sum[] /= aggr.n[]
             return nothing
         end
-        aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, n;
+        # map_mc does not finalize
+        aggr = WWFR.map_mc(model, sample, initialize, aggregate!, n;
                           progressmeter=false)
         @test aggr.sum === storage.sum && aggr.n === storage.n
         @test length(aggr.sample_seeds) == n
-        @test aggr.sum[] == 5.0
+        @test aggr.sum[] == 5.0n
         @test aggr.n[] == n
-        @test events == [:initialize; repeat([:sample, :model, :aggregate], n); :finalize]
+        @test events == [:initialize; repeat([:sample, :model, :aggregate], n)]
+        finalize!(aggr)  # explicit, not done by map_mc
+        @test aggr.sum[] == 5.0
+        @test events[end] == :finalize
     end
 end
 
@@ -232,7 +236,8 @@ end
     @test output.routing.c == out_ref.routing.c
     @test output.pressmelt.kappas == out_ref.pressmelt.kappas
 
-    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 3)
+    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 3)
+    finalize!(aggr)
     @test size(aggr.areas_total) == size(surfdem)
     @test size(aggr.lake_depth_free_surface) == size(surfdem)
     @test length(aggr.catchment_fluxes.total) == length(ctch_sinks)
@@ -302,11 +307,13 @@ end
     @test output.c == out_ref.c
     @test output.slen == out_ref.slen
 
-    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 3)
+    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 3)
+    finalize!(aggr)
     @test size(aggr.areas_total) == size(dem)
     @test size(aggr.catchments, 3) == length(ctch_sinks)
     @test aggr.n_samples[] == 3
 end
 
 include("seeding.jl")
+include("combine.jl")
 end

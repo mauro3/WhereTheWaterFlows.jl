@@ -19,7 +19,8 @@ ctch_sinks = [CartesianIndices((2:2, 2:n-1))[:]] # aggregate all discharge going
                                                  source, source_uc,
                                                  ctch_sinks)
 
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 20; progressmeter=false)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 20; progressmeter=false)
+finalize!(aggr)
 
 println("WhereTheWaterFlowsRandomly simple example (WWF + uncertain source)")
 println("samples: ", aggr.n_samples[])
