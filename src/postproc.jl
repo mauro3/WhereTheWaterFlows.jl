@@ -273,34 +273,40 @@ function find_hinges(a, b, source; nout=Int(max(maximum(a.labels), maximum(b.lab
 end
 
 """
-    catchments(dir, sinks::Union{Vector{Vector{CartesianIndex{2}}}, Vector{<:CartesianIndices{2}}}, dem=nothing;
-                    check_sinks_overlap=true)
+    catchments(dir, groups) -> labels
 
-Make a map of catchments from different (non-overlapping) sinks.
+Label each cell with the number of the group its water reaches first, following `dir`
+downstream; `0` where it reaches none.
 
-See also: `catchment`
+- `groups`: collections of cells, e.g. outlets (groups of sinks) or lakes. They must not
+  share cells but may be nested: the cells upstream of a lake within an outlet's catchment
+  get the lake's number.
+
+Return a `UInt8` matrix; at most 255 groups.
+
+Unlike the masks of [`catchment`](@ref), which include all upstream cells (so a lake's
+catchment lies within its outlet's), the labels partition the domain. For outlets,
+[`outlet_labels`](@ref) gives the same labels from the colours `c` of `waterflows`.
 """
-function catchments(dir, sinks::Union{Vector{Vector{CartesianIndex{2}}}, Vector{<:CartesianIndices{2}}};
-                    check_sinks_overlap=true)
-
-    ncs = length(sinks)
-    if check_sinks_overlap
-        for s in sinks
-            for loc in s
-                for ss in sinks
-                    ss===s && continue
-                    loc in ss && error("Detected overlapping skinks.")
-                end
-            end
-        end
+function catchments(dir, groups)
+    length(groups) > typemax(UInt8) && throw(ArgumentError("More than 255 groups"))
+    labels = fill!(similar(dir, UInt8), 0)
+    # label all group cells first, such that they end the upstream walks of other groups
+    for (g, cells) in enumerate(groups), I in cells
+        labels[I] ∉ (0, g) && throw(ArgumentError("Groups $(labels[I]) and $g share cell $I"))
+        labels[I] = g
     end
-    @assert ncs<255 "More than 255 sinks not supported (yet)." # then use something else than UInt8
-    out = fill!(similar(dir, UInt8), 0)
-    for (i,s) in enumerate(sinks)
-        c = catchment(dir, s)
-        out .+= c*i
+    for cells in groups, I in cells
+        _label_upstream!(labels, dir, I)
     end
-    return out
+    return labels
+end
+# Give the unlabelled cells upstream of `I` its label.
+function _label_upstream!(labels, dir, I)
+    for J in iterate_D9(I, dir)
+        labels[J] == 0 && flowsinto(J, dir[J], I) &&
+            (labels[J] = labels[I]; _label_upstream!(labels, dir, J))
+    end
 end
 
 """

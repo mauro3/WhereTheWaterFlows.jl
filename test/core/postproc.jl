@@ -44,10 +44,22 @@ end
 
         sinks = [CartesianIndices((2:4,7:9)), CartesianIndices((5:8,1:3))]
         ss = [collect(sinks[1])[:]; collect(sinks[2])[:]]
-        @test (catchments(dir, sinks) .> 0) == catchment(dir, ss)
+        labels = catchments(dir, sinks)
+        @test (labels .> 0) == catchment(dir, ss)
+        @test catchments(dir, reverse(sinks)) == ifelse.(labels .> 0, 3 .- labels, 0)
 
         @test length(unique(prune_catchments(c, 10))) < length(unique(c))
     end
+end
+@testset "catchments of nested groups" begin
+    # 1×6 strip flowing right into the sink at 6; a "lake" at cell 3 lies on the way
+    right = WWF.ind2dir(CartesianIndex(0, 1))
+    dir = reshape([fill(right, 5); WWF.SINK], 1, 6)
+    outlet, lake = [CartesianIndex(1, 6)], [CartesianIndex(1, 3)]
+    @test vec(catchments(dir, [outlet, lake])) == [2, 2, 2, 1, 1, 1]
+    @test vec(catchments(dir, [lake])) == [1, 1, 1, 0, 0, 0]
+    @test_throws ArgumentError catchments(dir, fill(CartesianIndex{2}[], 256))
+    @test_throws ArgumentError catchments(dir, [outlet, [lake; outlet]])
 end
 @testset "In-place catchment" begin
     dir = fill(WWF.ind2dir(CartesianIndex(1,0)), 5, 4)
