@@ -1,7 +1,7 @@
 # Misc post-processing functions
 
 export catchment, catchment!, catchments, catchment_flux, prune_catchments, fill_dem
-public find_source_area_exits
+public find_source_area_exits, outlet_labels, find_hinges
 
 """
     prune_catchments(catchments, minsize)
@@ -85,7 +85,7 @@ catchment!(mask::AbstractMatrix{Bool}, dir, ij::Tuple{Integer,Integer}) =
 catchment!(mask::AbstractMatrix{Bool}, dir, ij::CartesianIndex) =
     catchment!(mask, dir, (ij,))
 function catchment!(mask::AbstractMatrix{Bool}, dir, seeds)
-    axes(mask) == axes(dir) || throw(DimensionMismatch("Mask and direction axes differ"))
+    axes(mask) != axes(dir) && throw(DimensionMismatch("Mask and direction axes differ"))
     # Expose packed-bit storage without changing the output container.
     # https://github.com/rafaqz/DimensionalData.jl/issues/1244
     fill!(vec(mask), false)
@@ -117,7 +117,7 @@ The total flux, i.e. input, in one catchment.
 """
 catchment_flux(cellarea, c, color) = catchment_flux(cellarea, c.==color)
 function catchment_flux(cellarea, c::Union{BitArray, AbstractMatrix{<:Bool}})
-    size(cellarea) == size(c) || throw(DimensionMismatch("Flux and mask sizes differ"))
+    size(cellarea) != size(c) && throw(DimensionMismatch("Flux and mask sizes differ"))
     total = zero(Base.promote_op(Base.add_sum, eltype(cellarea), eltype(cellarea)))
     for i in Base.LogicalIndex{Int}(vec(c))
       total += cellarea[i]
@@ -161,11 +161,11 @@ function find_source_area_exits(dir::AbstractMatrix, sinks,
                                 labels::AbstractMatrix{<:Integer}, source::AbstractMatrix;
                                 nlabels=maximum(labels))
     Base.require_one_based_indexing(dir, labels, source)
-    axes(dir) == axes(labels) == axes(source) ||
+    !(axes(dir) == axes(labels) == axes(source)) &&
         throw(DimensionMismatch("Directions, labels and source grids differ"))
-    0 <= minimum(labels) && maximum(labels) <= nlabels ||
+    (minimum(labels) < 0 || maximum(labels) > nlabels) &&
         throw(ArgumentError("Labels must lie between zero and nlabels"))
-    all(I -> dir[I] in (SINK, PIT), sinks) ||
+    !all(I -> dir[I] in (SINK, PIT), sinks) &&
         throw(ArgumentError("All `sinks` must be sink or pit cells"))
     T = float(eltype(source))
     s = (;dir, labels, source,
@@ -203,34 +203,110 @@ function _find_source_area_exits!(s, I)
 end
 
 """
-    catchments(dir, sinks::Union{Vector{Vector{CartesianIndex{2}}}, Vector{<:CartesianIndices{2}}}, dem=nothing;
-                    check_sinks_overlap=true)
+    outlet_labels(c, sinks, outlets)
 
-Make a map of catchments from different (non-overlapping) sinks.
+Label each cell with the number of the outlet it drains to.
 
-See also: `catchment`
+# Arguments
+- `c`, `sinks`: catchment colours and sinks as returned by [`waterflows`](@ref).
+- `outlets`: groups of sink cells, e.g. grounding-line sections.
+
+# Returns
+- Matrix of outlet numbers (`UInt8` for up to 255 outlets, else `UInt16`); `0` for cells
+  draining to a sink in no outlet, or to a pit.
+
+Note that this is much faster than re-calculating them using `catchments`.
 """
-function catchments(dir, sinks::Union{Vector{Vector{CartesianIndex{2}}}, Vector{<:CartesianIndices{2}}};
-                    check_sinks_overlap=true)
+function outlet_labels(c, sinks, outlets)
+    T = length(outlets) <= typemax(UInt8) ? UInt8 : UInt16
+    colour = Dict(I => k for (k, I) in enumerate(sinks)) # sink cell -> its colour in `c`
+    outlet = zeros(T, length(sinks))                     # sink colour -> outlet number
+    for (g, cells) in enumerate(outlets), I in cells
+        k = get(colour, I, 0)
+        k == 0 && throw(ArgumentError("Outlet cell $I is not a sink"))
+        outlet[k] = g
+    end
+    return map(k -> 1 <= k <= length(sinks) ? outlet[k] : zero(T), c)
+end
 
-    ncs = length(sinks)
-    if check_sinks_overlap
-        for s in sinks
-            for loc in s
-                for ss in sinks
-                    ss===s && continue
-                    loc in ss && error("Detected overlapping skinks.")
-                end
-            end
-        end
+"""
+    find_hinges(a, b, source; nout)
+
+Find where water switches outlet between two routings `a` and `b`: the hinges.
+
+Cells whose outlet differs between `a` and `b` form contested areas, one per ordered
+outlet pair. In each routing, the source of each contested area is followed to where it
+finally leaves the area (see [`find_source_area_exits`](@ref)). Unlabelled cells (`0`)
+are never contested.
+
+# Arguments
+- `a`, `b`: the two routings, named tuples `(; dir, sinks, labels)` with the D8 directions,
+  sinks and outlet labels (see [`outlet_labels`](@ref)).
+- `source`: source per cell, the same for both routings.
+- `nout`: number of outlets; defaults to the largest label.
+
+# Returns
+Named tuple with
+- `cells`, `flux`: the exit cells and the flux leaving there.
+- `from`, `to`: outlet in `a` and in `b` of the exit's contested area.
+- `state`: the routing of the exit, `1` for `a` and `2` for `b`.
+- `switched`: total source that changes outlet; the fluxes of each routing sum to it.
+"""
+function find_hinges(a, b, source; nout=Int(max(maximum(a.labels), maximum(b.labels))))
+    # 1. contested areas: code u + (v-1)*nout of the ordered outlet pair (u, v), else 0
+    T = nout^2 <= typemax(UInt16) ? UInt16 : Int
+    contested(u, v) = u != v && u > 0 && v > 0
+    codes = map((u, v) -> contested(u, v) ? T(u + (v - 1) * nout) : zero(T), a.labels, b.labels)
+    switched = sum(source[i] for i in eachindex(codes) if codes[i] > 0; init=zero(float(eltype(source))))
+    # 2. final exits of each contested area in both routings
+    L = eltype(a.labels)
+    out = (; cells=CartesianIndex{2}[], flux=typeof(switched)[], from=L[], to=L[], state=UInt8[])
+    for (state, routing) in enumerate((a, b))
+        r = find_source_area_exits(routing.dir, routing.sinks, codes, source; nlabels=nout^2)
+        !isapprox(sum(r.flux), switched; rtol=1e-10, atol=1e-8) &&
+            error("Contested source not fully routed to the sinks")
+        append!(out.cells, r.cells); append!(out.flux, r.flux)
+        append!(out.from, L.(mod1.(r.labels, nout))); append!(out.to, L.(cld.(r.labels, nout)))
+        append!(out.state, fill(UInt8(state), length(r.cells)))
     end
-    @assert ncs<255 "More than 255 sinks not supported (yet)." # then use something else than UInt8
-    out = fill!(similar(dir, UInt8), 0)
-    for (i,s) in enumerate(sinks)
-        c = catchment(dir, s)
-        out .+= c*i
+    return (; out..., switched)
+end
+
+"""
+    catchments(dir, groups) -> labels
+
+Label each cell with the number of the group its water reaches first, following `dir`
+downstream; `0` where it reaches none.
+
+- `groups`: collections of cells, e.g. outlets (groups of sinks) or lakes. They must not
+  share cells but may be nested: the cells upstream of a lake within an outlet's catchment
+  get the lake's number.
+
+Return a `UInt8` matrix; at most 255 groups.
+
+Unlike the masks of [`catchment`](@ref), which include all upstream cells (so a lake's
+catchment lies within its outlet's), the labels partition the domain. For outlets,
+[`outlet_labels`](@ref) gives the same labels from the colours `c` of `waterflows`.
+"""
+function catchments(dir, groups)
+    length(groups) > typemax(UInt8) && throw(ArgumentError("More than 255 groups"))
+    labels = fill!(similar(dir, UInt8), 0)
+    # label all group cells first, such that they end the upstream walks of other groups
+    for (g, cells) in enumerate(groups), I in cells
+        labels[I] ∉ (0, g) && throw(ArgumentError("Groups $(labels[I]) and $g share cell $I"))
+        labels[I] = g
     end
-    return out
+    for cells in groups, I in cells
+        _label_upstream!(labels, dir, I)
+    end
+    return labels
+end
+# Give the unlabelled cells upstream of `I` its label.
+function _label_upstream!(labels, dir, I)
+    for J in iterate_D9(I, dir)
+        labels[J] == 0 && flowsinto(J, dir[J], I) &&
+            (labels[J] = labels[I]; _label_upstream!(labels, dir, J))
+    end
 end
 
 """

@@ -51,12 +51,12 @@ opts = parse_common_args(
     mock_default_runs = nothing,
 )
 
-opts.mode == "real" || error("run_grass.jl only supports --mode real")
+opts.mode != "real" && error("run_grass.jl only supports --mode real")
 
 grass_bin = get(ENV, "GRASS_BIN", "grass")
 grass_nprocs = tryparse(Int, get(ENV, "GRASS_NPROCS", "1"))
 isnothing(grass_nprocs) && error("GRASS_NPROCS must be an integer")
-grass_nprocs >= 1 || error("GRASS_NPROCS must be >= 1")
+grass_nprocs < 1 && error("GRASS_NPROCS must be >= 1")
 
 function watershed_supports_nprocs(grass_bin::String, mapset::String)
     cmd = `$grass_bin $mapset --exec r.watershed --help`

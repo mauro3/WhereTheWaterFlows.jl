@@ -1,15 +1,17 @@
 module Randomly
 
 using ..WhereTheWaterFlows
+const WWF = WhereTheWaterFlows
 using ..Subglacially
 
 using ProgressMeter
 using Random
+using Serialization
 
 include("grf.jl")
 include("blocksparse.jl")
 
-export Uncertainty, map_mc, make_fns_subaerial, make_fns_subglacial,
+export Uncertainty, map_mc, combine!, make_fns_subaerial, make_fns_subglacial,
        gaussian_kernel, exponential_kernel
 public field_rng
 
@@ -88,67 +90,158 @@ function make_field_realization(rng::AbstractRNG, field, sampler, uncert::Uncert
 end
 
 """
-    map_mc(model, sample, initialize, aggregate!, finalize!, n;
-           progressmeter=true, seed=nothing, seeds=nothing)
+    map_mc(model, sample, initialize, aggregate!, n;
+           progressmeter=true, seed=nothing, aggr=nothing, checkpoint=nothing, checkpoint_every=20)
 
-Run Monte Carlo sampling and aggregate model outputs in place.
+Run Monte Carlo sampling and aggregate model outputs in place; can continue a run.
 
 Args
 - model   -- the model function, runs with `output = model(sample(seed)...)`
 - sample  -- `input = sample(seed)` returns the sample for the `UInt64` `seed`, to use
              as input to model. The same seed must give the same sample.
 - initialize -- called once to create aggregation storage (no arguments); must return
-                a named tuple
+                a named tuple `aggr = initialize()`
 - aggregate! -- called as `aggregate!(aggr, model(sample(seed)...))` for each of the `n` realizations
-- finalize! -- called as `finalize!(aggr)` once at the end and updates `aggr` in-place.
 
 Kwargs
 - `progressmeter=true` -- set `false` to suppress progress updates
-- `seed=nothing` -- seeds the stream from which the per-draw seeds are taken;
-  `nothing` uses `Random.default_rng()`. Draw `k` gets the same seed whatever `n` is.
-- `seeds=nothing` -- alternatively, the `n` per-draw seeds, e.g. to rerun a selection
-  of draws from `aggr.sample_seeds`
+- `seed=nothing` -- the run's seed, from whose stream the per-draw seeds are taken;
+  `nothing` picks one at random. Draw `k` gets the same seed whatever `n` is.
+- checkpointing:
+  - `checkpoint=nothing` -- file to save the aggregate to (`deserialize(file)` reads it);
+    `nothing` saves nothing
+  - `checkpoint_every=20` -- save every that many draws and after the last one; at most
+    that many draws are lost on a crash or Ctrl-C. Keep it even with hinges, so that
+    checkpoints hold whole pairs and can be combined.
+- resuming, from either:
+  - `checkpoint=file` -- if `file` exists, continue the aggregate in it
+  - `aggr=nothing` -- an aggregate to continue in place (not with an existing `file`)
 
-Return the aggregate extended with `sample_seeds`, the seed of each draw in
-accumulation order. Draw `k` can be replayed with `model(sample(aggr.sample_seeds[k])...)`.
+The run continues with its seed up to `n` draws; a larger `n` runs more draws. It
+errors if the aggregate holds more than `n` draws, has another `seed`, combines
+several runs or is finalized.
+
+Return the aggregate, extended with `sample_seeds`, the seed of each draw in
+accumulation order, and `runs = [(; seed, n)]`, the run's seed and number of draws (one
+entry per run once combined).
+
+Draw `k` can be replayed with `model(sample(aggr.sample_seeds[k])...)`.
+
+The aggregate is not finalized: merge runs with [`combine!`](@ref), then call `finalize!(aggr)` once
+when done.
 
 The sample count must be at most 2048 because catchment frequencies use Float16
 counts.
 """
-function map_mc(model, sample, initialize, aggregate!, finalize!, n;
-                progressmeter=true, seed=nothing, seeds=nothing)
+function map_mc(model, sample, initialize, aggregate!, n;
+                progressmeter=true, seed=nothing, aggr=nothing, checkpoint=nothing, checkpoint_every=20)
     n>2048 && error("""Cannot take more than 2048 samples as otherwise
                        the aggregation for the catchment probabilities does not work anymore
                        as Float16 are used.""")
-    seeds = if isnothing(seeds)
-        # draw all seeds up front, such that sampling cannot shift the seed stream
-        rng = isnothing(seed) ? Random.default_rng() : Xoshiro(seed)
-        rand(rng, UInt64, n)
+    # initialize aggregate storage, or continue `aggr` or the checkpoint
+    if !isnothing(checkpoint) && isfile(checkpoint)
+        !isnothing(aggr) && throw(ArgumentError("Pass `aggr` or an existing checkpoint, not both"))
+        aggr = deserialize(checkpoint)
+    end
+    aggr = if !isnothing(aggr)
+        a = aggr
+        length(a.runs) != 1 && throw(ArgumentError(
+            "The aggregate combines several runs; continue those instead"))
+        haskey(a, :finalized) && a.finalized[] && throw(ArgumentError(
+            "Cannot continue a finalized aggregate"))
+        !isnothing(seed) && seed != only(a.runs).seed && throw(ArgumentError(
+            "The aggregate has seed $(only(a.runs).seed), not $seed"))
+        only(a.runs).n > n && throw(ArgumentError(
+            "The aggregate holds more than $n draws"))
+        a
     else
-        isnothing(seed) || throw(ArgumentError("Pass either `seed` or `seeds`, not both"))
-        length(seeds) == n || throw(DimensionMismatch("Expected $n seeds, got $(length(seeds))"))
-        collect(UInt64, seeds)
+        a = initialize()
+        (!(a isa NamedTuple) || haskey(a, :sample_seeds) || haskey(a, :runs)) && throw(ArgumentError(
+            "`initialize()` must return a named tuple without `sample_seeds` or `runs` fields"))
+        merge(a, (;sample_seeds=UInt64[], runs=[(; seed=UInt64(isnothing(seed) ? rand(UInt64) : seed), n=0)]))
     end
+    # draw all seeds up front, such that sampling cannot shift the seed stream
+    run_seed, done = only(aggr.runs)
+    seeds = rand(Xoshiro(run_seed), UInt64, n)
+    aggr.sample_seeds != seeds[1:done] && error(
+        "The aggregate's draws differ from its seed's stream (other Julia version?)")
+    p = Progress(n; enabled=progressmeter)
+    update!(p, done)
+    for i=done+1:n
+        aggregate!(aggr, model(sample(seeds[i])...))
+        push!(aggr.sample_seeds, seeds[i])
+        aggr.runs[1] = (; seed=run_seed, n=i)
+        next!(p)
+        !isnothing(checkpoint) && (i % checkpoint_every == 0 || i == n) &&
+            _save_checkpoint(checkpoint, aggr)
+    end
+    return aggr
+end
 
-    lockobj = Threads.ReentrantLock()
-    # initialize aggregate storage
-    aggr = initialize()
-    aggr isa NamedTuple && !haskey(aggr, :sample_seeds) || throw(ArgumentError(
-        "`initialize()` must return a named tuple without a `sample_seeds` field"))
-    p = Progress(n)
-    # Threading issues:
-    # - excessive memory usage (mem-leak? Maybe fixed now with hand-rolled GRF)
-    for i=1:n
-        input = sample(seeds[i])
-        res = model(input...)
-        lock(lockobj) do
-            aggregate!(aggr, res)
-        end
-        progressmeter && next!(p)
+# Write to a temporary file first, such that an interrupt never leaves a broken checkpoint.
+function _save_checkpoint(path, aggr)
+    serialize(path * ".tmp", aggr)
+    mv(path * ".tmp", path; force=true)
+end
+
+"""
+    combine!(a, b) -> a
+
+Add the unfinalized Monte Carlo aggregate `b` to `a`, e.g. to merge two runs or halves.
+
+Follows the convention of the built-in aggregates: arrays with two or more dimensions
+and numeric `Ref`s are sums and are added; vectors are per-draw records and are appended
+(vectors of vectors element-wise); named tuples are combined field by field. Other
+fields, e.g. an unpaired hinge draw, must be `nothing` in both.
+
+The runs must have distinct seeds. With hinges, each run must have an even number of
+draws.
+"""
+function combine!(a::NamedTuple, b::NamedTuple)
+    keys(a) != keys(b) && throw(ArgumentError("Aggregates have different fields"))
+    haskey(a, :finalized) && (a.finalized[] || b.finalized[]) &&
+        throw(ArgumentError("Cannot combine finalized aggregates"))
+    haskey(a, :sample_seeds) && !isdisjoint(a.sample_seeds, b.sample_seeds) &&
+        throw(ArgumentError("Aggregates share draws (same seeds)"))
+    haskey(a, :n_samples) && haskey(a, :catchments) && a.n_samples[] + b.n_samples[] > 2048 &&
+        error("Cannot combine to more than 2048 samples (Float16 catchment counts)")
+    for k in keys(a)
+        k != :finalized && _combine!(a[k], b[k])
     end
-    # finalize aggregate
-    finalize!(aggr)
-    return merge(aggr, (;sample_seeds=seeds))
+    return a
+end
+_combine!(a::NamedTuple, b::NamedTuple) = (foreach(_combine!, a, b); a)
+_combine!(a::Base.RefValue{<:Number}, b::Base.RefValue{<:Number}) = (a[] += b[]; a)
+_combine!(a::Base.RefValue, b::Base.RefValue) = isnothing(a[]) && isnothing(b[]) ? a :
+    throw(ArgumentError("Cannot combine aggregates with an unpaired hinge draw"))
+_combine!(a::AbstractVector, b::AbstractVector) = append!(a, b)
+_combine!(a::AbstractVector{<:AbstractVector}, b::AbstractVector{<:AbstractVector}) =
+    (foreach(append!, a, b); a)
+_combine!(a::AbstractArray, b::AbstractArray) = _add!(a, b)
+
+# Hinges (see `find_hinges`) between the disjoint draw pairs (1,2), (3,4), ... of a run,
+# with the prescribed (baseline) source; the first draw of a pair waits in `hinge_pending`.
+_init_hinges(sz) = (;hinge=zeros(Float32, sz), hinge_pairs=NamedTuple[], hinge_pending=Ref{Any}(nothing))
+function _aggregate_hinges!(aggr, routing, outlets, source)
+    labels = WWF.outlet_labels(routing.c, routing.sinks, outlets)
+    current = (;routing.dir, routing.sinks, labels)
+    pending = aggr.hinge_pending[]
+    isnothing(pending) && return (aggr.hinge_pending[] = current; aggr)
+    h = WWF.find_hinges(pending, current, source; nout=length(outlets))
+    for (I, q) in zip(h.cells, h.flux)
+        aggr.hinge[I] += q
+    end
+    push!(aggr.hinge_pairs, h)
+    aggr.hinge_pending[] = nothing
+    return aggr
+end
+# mean exit flux per cell and draw
+_finalize_hinges!(aggr) = (np = length(aggr.hinge_pairs); np > 0 && (aggr.hinge ./= 2np); aggr)
+
+# Mark the aggregate as finalized; finalizing twice would divide twice.
+function _set_finalized!(aggr)
+    aggr.finalized[] && throw(ArgumentError("Aggregate is already finalized"))
+    aggr.finalized[] = true
 end
 
 """
@@ -163,7 +256,8 @@ end
                           min_lake_depth=10.0, # default min lake depth under which value are not aggregated
                           rhow=RHOW, rhoi=RHOI,
                           catchment_storage=:blocksparse,
-                          catchment_blocksize=_CATCHMENT_BLOCKSIZE)
+                          catchment_blocksize=_CATCHMENT_BLOCKSIZE,
+                          hinges=false)
 
 Build a named tuple of callbacks for stochastic subglacial routing with `map_mc`.
 
@@ -189,6 +283,11 @@ Kwargs
 - `catchment_blocksize` -- square tile size for `:blocksparse` storage; defaults to
   50. It changes memory use and update performance, not results, and is ignored for
   `:dense` storage.
+- `hinges=false` -- also compute the hinges (see `WWF.find_hinges`) between
+  the draw pairs (1,2), (3,4), ..., with `ctch_sinks` as outlets (they must consist of
+  sink cells) and the baseline `source` times `dx^2`. Adds `hinge` (exit flux per cell,
+  summed; after `finalize!` the mean per draw) and `hinge_pairs` (one `find_hinges`
+  result per pair).
 
 Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `model(surf, bed, floatfrac, source)` returns
@@ -199,6 +298,7 @@ Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `initialize()` creates fresh aggregate storage.
 - `aggregate!(aggr, out)` accumulates one model output in place.
 - `finalize!(aggr)` normalizes accumulated maps, leaving per-sample vectors unchanged.
+  Call it once, when done; it sets `aggr.finalized[]`.
 """
 function make_fns_subglacial(dx,
                               surfdem::AbstractMatrix, surfdem_uc,
@@ -211,10 +311,10 @@ function make_fns_subglacial(dx,
                               min_lake_depth=10.0, # default min lake depth under which value are not aggregated
                               rhow=Subglacially.RHOW, rhoi=Subglacially.RHOI,
                               catchment_storage=:blocksparse,
-                              catchment_blocksize=_CATCHMENT_BLOCKSIZE)
+                              catchment_blocksize=_CATCHMENT_BLOCKSIZE,
+                              hinges=false)
 
-    size(floatfrac) == size(surfdem) || throw(DimensionMismatch(
-        "floatfrac must have the same size as surfdem"))
+    size(floatfrac) != size(surfdem) && throw(DimensionMismatch("floatfrac must have the same size as surfdem"))
 
     model(surf, bed, floatfrac, source) = ((;surf, bed, dx, floatfrac, source),
                                              Subglacially.waterflows_subglacial(surf, bed, dx, floatfrac, source, mask;
@@ -222,20 +322,17 @@ function make_fns_subglacial(dx,
                                                                                 bnd_as_sink=true,
                                                                                 nan_as_sink=true,
                                                                                 rhow, rhoi, ctch_sinks))
-
-    sample = let
-        # pre-compute the GRF samplers
-        surfdem_grf_sampler = make_sampler(dx, surfdem, surfdem_uc)
-        beddem_grf_sampler = make_sampler(dx, beddem, beddem_uc)
-        floatfrac_grf_sampler = make_sampler(dx, floatfrac, floatfrac_uc)
-        source_grf_sampler = make_sampler(dx, source, source_uc)
-        function (seed=rand(UInt64))
-            surf = make_field_realization(field_rng(seed, :surface), surfdem, surfdem_grf_sampler, surfdem_uc)
-            bed = make_field_realization(field_rng(seed, :bed), beddem, beddem_grf_sampler, beddem_uc)
-            float = make_field_realization(field_rng(seed, :floatfrac), floatfrac, floatfrac_grf_sampler, floatfrac_uc)
-            src = make_field_realization(field_rng(seed, :source), source, source_grf_sampler, source_uc)
-            return surf, bed, float, src
-        end
+    # pre-compute the GRF samplers
+    surfdem_grf_sampler = make_sampler(dx, surfdem, surfdem_uc)
+    beddem_grf_sampler = make_sampler(dx, beddem, beddem_uc)
+    floatfrac_grf_sampler = make_sampler(dx, floatfrac, floatfrac_uc)
+    source_grf_sampler = make_sampler(dx, source, source_uc)
+    function sample(seed=rand(UInt64))
+        surf = make_field_realization(field_rng(seed, :surface), surfdem, surfdem_grf_sampler, surfdem_uc)
+        bed = make_field_realization(field_rng(seed, :bed), beddem, beddem_grf_sampler, beddem_uc)
+        float = make_field_realization(field_rng(seed, :floatfrac), floatfrac, floatfrac_grf_sampler, floatfrac_uc)
+        src = make_field_realization(field_rng(seed, :source), source, source_grf_sampler, source_uc)
+        return surf, bed, float, src
     end
 
     # initialize storage
@@ -259,10 +356,12 @@ function make_fns_subglacial(dx,
           n_samples = Ref(0),
           lake_vol_fixed_surface = Float32[],
           lake_vol_free_surface = Float32[],
-          )
+          finalized = Ref(false),
+          (hinges ? _init_hinges(sz) : (;))...)
     end
 
     # aggregate values
+    hinge_source = hinges ? source .* dx^2 : nothing
     function aggregate!(aggr, res)
         # unpack
         input, output = res
@@ -294,6 +393,7 @@ function make_fns_subglacial(dx,
             push!(aggr.catchment_fluxes.pressmelt[i], fluxes.pressmelt[i])
             _accumulate_catchment!(aggr.catchments, masks[i], i)
         end
+        hinges && _aggregate_hinges!(aggr, output.routing, ctch_sinks, hinge_source)
 
         aggr.n_samples[] += 1
         return aggr
@@ -302,6 +402,7 @@ function make_fns_subglacial(dx,
     # Finalize by taking the mean (except for the catchment_fluxes, which are separate records
     # for each forward model run)
     function finalize!(aggr)
+        _set_finalized!(aggr)
         n = aggr.n_samples[]
         aggr.areas_total ./= n
         aggr.areas_extra ./= n
@@ -316,6 +417,7 @@ function make_fns_subglacial(dx,
         aggr.kappas ./= n
 
         _normalize_catchments!(aggr.catchments, n)
+        hinges && _finalize_hinges!(aggr)
 
         return aggr
     end
@@ -332,7 +434,8 @@ end
                         bnd_as_sink=true,
                         nan_as_sink=true,
                         catchment_storage=:blocksparse,
-                        catchment_blocksize=_CATCHMENT_BLOCKSIZE)
+                        catchment_blocksize=_CATCHMENT_BLOCKSIZE,
+                        hinges=false)
 
 Build a named tuple of callbacks for stochastic subaerial routing with `map_mc`.
 
@@ -343,13 +446,18 @@ Args
 - `ctch_sinks` -- sink groups used for catchment masks/flux aggregation
 
 Kwargs
-- `drain_pits`, `bnd_as_sink`, `nan_as_sink` -- forwarded to `WhereTheWaterFlows.waterflows`
+- `drain_pits`, `bnd_as_sink`, `nan_as_sink` -- forwarded to `WWF.waterflows`
 - `catchment_storage` -- `:blocksparse` (default) for lazy-zero tiled storage,
   or `:dense` for a conventional Float16 array. Both retain `(x, y, group)` indexing.
   Counts and final probabilities use the same storage; other outputs are unchanged.
 - `catchment_blocksize` -- square tile size for `:blocksparse` storage; defaults to
   50. It changes memory use and update performance, not results, and is ignored for
   `:dense` storage.
+- `hinges=false` -- also compute the hinges (see `WWF.find_hinges`) between
+  the draw pairs (1,2), (3,4), ..., with `ctch_sinks` as outlets (they must consist of
+  sink cells) and the baseline `source` times `dx^2`. Adds `hinge` (exit flux per cell,
+  summed; after `finalize!` the mean per draw) and `hinge_pairs` (one `find_hinges`
+  result per pair).
 
 Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `model(dem_, source_)` returns `(; dem, dx, source), waterflows(...)`.
@@ -359,6 +467,7 @@ Return `(; model, sample, initialize, aggregate!, finalize!)`:
 - `initialize()` creates fresh aggregate storage.
 - `aggregate!(aggr, out)` accumulates one model output in place.
 - `finalize!(aggr)` normalizes accumulated maps, leaving per-sample vectors unchanged.
+  Call it once, when done; it sets `aggr.finalized[]`.
 """
 function make_fns_subaerial(dx,
                             dem, dem_uc,
@@ -368,20 +477,20 @@ function make_fns_subaerial(dx,
                             bnd_as_sink=true,
                             nan_as_sink=true,
                             catchment_storage=:blocksparse,
-                            catchment_blocksize=_CATCHMENT_BLOCKSIZE)
+                            catchment_blocksize=_CATCHMENT_BLOCKSIZE,
+                            hinges=false)
 
     model(dem_, source_) = ((;dem=dem_, dx, source=source_),
-                            WhereTheWaterFlows.waterflows(dem_, source_ .* dx^2;
+                            WWF.waterflows(dem_, source_ .* dx^2;
                                                           drain_pits, bnd_as_sink, nan_as_sink))
 
-    sample = let
-        dem_sampler = make_sampler(dx, dem, dem_uc)
-        source_sampler = make_sampler(dx, source, source_uc)
-        function (seed=rand(UInt64))
-            dem_ = make_field_realization(field_rng(seed, :dem), dem, dem_sampler, dem_uc)
-            src_ = make_field_realization(field_rng(seed, :source), source, source_sampler, source_uc)
-            return dem_, src_
-        end
+    # pre-compute the GRF samplers
+    dem_sampler = make_sampler(dx, dem, dem_uc)
+    source_sampler = make_sampler(dx, source, source_uc)
+    function sample(seed=rand(UInt64))
+        dem_ = make_field_realization(field_rng(seed, :dem), dem, dem_sampler, dem_uc)
+        src_ = make_field_realization(field_rng(seed, :source), source, source_sampler, source_uc)
+        return dem_, src_
     end
 
     # initialize storage
@@ -392,8 +501,11 @@ function make_fns_subaerial(dx,
                 catchments = _init_catchments(sz, length(ctch_sinks), catchment_storage;
                                               blocksize=catchment_blocksize),
                 catchment_fluxes = [Float32[] for _ in ctch_sinks],
-                n_samples = Ref(0))
+                n_samples = Ref(0),
+                finalized = Ref(false),
+                (hinges ? _init_hinges(sz) : (;))...)
     end
+    hinge_source = hinges ? source .* dx^2 : nothing
 
     # aggregate values
     catchment_mask = similar(BitArray, axes(dem)) # scratch storage to avoid allocations
@@ -403,11 +515,12 @@ function make_fns_subaerial(dx,
         aggr.stream_length .+= output.slen
 
         for i=1:length(ctch_sinks)
-            WhereTheWaterFlows.catchment!(catchment_mask, output.dir, ctch_sinks[i])
+            WWF.catchment!(catchment_mask, output.dir, ctch_sinks[i])
             _accumulate_catchment!(aggr.catchments, catchment_mask, i)
-            flux = WhereTheWaterFlows.catchment_flux(input.source, catchment_mask) * input.dx^2
+            flux = WWF.catchment_flux(input.source, catchment_mask) * input.dx^2
             push!(aggr.catchment_fluxes[i], flux)
         end
+        hinges && _aggregate_hinges!(aggr, output, ctch_sinks, hinge_source)
 
         aggr.n_samples[] += 1
         return aggr
@@ -415,10 +528,12 @@ function make_fns_subaerial(dx,
 
     # finalize output
     function finalize!(aggr)
+        _set_finalized!(aggr)
         n = aggr.n_samples[]
         aggr.areas_total ./= n
         aggr.stream_length ./= n
         _normalize_catchments!(aggr.catchments, n)
+        hinges && _finalize_hinges!(aggr)
         return aggr
     end
 

@@ -91,7 +91,7 @@ occupied(A) = count(B -> B isa Array, WWFR.blocks(A))
     @test all(==(Float16(2048)),exact)
     WWFR._normalize_catchments!(exact,2048)
     @test all(isone,exact)
-    @test_throws ErrorException WWFR.map_mc(nothing,nothing,nothing,nothing,nothing,2049;progressmeter=false)
+    @test_throws ErrorException WWFR.map_mc(nothing,nothing,nothing,nothing,2049;progressmeter=false)
 end
 
 @testset "Configurable block size" begin
@@ -209,6 +209,8 @@ end
             actual,expected=getproperty(sparse,field),getproperty(dense,field)
             if field==:n_samples
                 @test actual[]==expected[]==3
+            elseif actual isa Ref
+                @test actual[]==expected[]
             elseif field==:catchments
                 @test Array(actual)==expected
             else

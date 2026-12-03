@@ -125,7 +125,8 @@ ctch_sinks = [CartesianIndices((1:10, 1:length(y)))[:], CartesianIndices((1:10, 
                                                    gamma=[0,WWFS.GAMMA][2],
                                                    mask)
 input, output = model(sample()...)
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 20)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 20)
+finalize!(aggr)
 WWF.plt_area(x, y, aggr.areas_total)
 # WWF.plt_area(x, y, aggr.sc_locs, prefn=x->x)
 WWF.plt_area(x, y, aggr.catchments[:,:,2], prefn=x->x)

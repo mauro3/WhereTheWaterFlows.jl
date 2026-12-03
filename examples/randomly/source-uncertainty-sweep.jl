@@ -24,7 +24,8 @@ function run_case(absuc, reluc, ondem; n_samples=24, n=100, dx=100.0)
                                                      source, source_uc,
                                                      ctch_sinks)
 
-    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, n_samples; progressmeter=false)
+    aggr = WWFR.map_mc(model, sample, initialize, aggregate!, n_samples; progressmeter=false)
+    finalize!(aggr)
 
     max_area = maximum(aggr.areas_total)
     max_slen = maximum(aggr.stream_length)

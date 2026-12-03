@@ -6,7 +6,7 @@ function collect_examples(root::AbstractString)
     files = String[]
     for (dir, _, fs) in walkdir(root)
         for f in fs
-            endswith(f, ".jl") || continue
+            !endswith(f, ".jl") && continue
             fl = joinpath(dir, f)
             basename(fl) == "run-all-examples.jl" && continue
             push!(files, fl)

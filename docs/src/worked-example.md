@@ -159,7 +159,8 @@ floatfrac_arr = fill(Float32(1.0), nx, ny)
     gamma = WWFS.GAMMA,
 )
 
-aggr = WWFR.map_mc(model, sample, initialize, aggregate!, finalize!, 10; progressmeter=false)
+aggr = WWFR.map_mc(model, sample, initialize, aggregate!, 10; progressmeter=false)
+finalize!(aggr)
 
 println("MC samples completed:        ", aggr.n_samples[])
 println("Mean max discharge [m³/s]:   ",
